@@ -1,4 +1,5 @@
 import base64
+import gc
 import io
 import json
 import math
@@ -521,6 +522,31 @@ def _apply_native_context_windows(model, enabled: bool, context_length: int, con
     except Exception as e:
         print(f"{LOG_PREFIX} Native context window patch warning: {e}")
         return model
+
+
+def _release_cloned_patcher(patcher, original_patcher):
+    """Break wrapper/context_handler circular references on temporary cloned ModelPatchers."""
+    if patcher is None or patcher is original_patcher:
+        return
+    try:
+        opts = getattr(patcher, "model_options", None)
+        if isinstance(opts, dict):
+            opts.pop("context_handler", None)
+            wrappers = opts.get("transformer_options")
+            if isinstance(wrappers, dict):
+                wrappers.clear()
+            opts.clear()
+    except Exception:
+        pass
+    try:
+        wrappers_attr = getattr(patcher, "wrappers", None)
+        if isinstance(wrappers_attr, dict):
+            wrappers_attr.clear()
+        callbacks_attr = getattr(patcher, "callbacks", None)
+        if isinstance(callbacks_attr, dict):
+            callbacks_attr.clear()
+    except Exception:
+        pass
 
 
 def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float) -> torch.Tensor:
@@ -1074,109 +1100,132 @@ class ComfyUIH3Edit:
         _send_progress(unique_id, "Applying LoRA & conditioning...", 0.22)
         work_model = model
         work_clip = clip
-        if vfx_lora_name and vfx_lora_name != "None" and abs(float(vfx_lora_strength)) > 1e-4:
-            lora_path = folder_paths.get_full_path("loras", vfx_lora_name)
-            if lora_path and os.path.isfile(lora_path):
-                lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
-                work_model, work_clip = comfy.sd.load_lora_for_models(
-                    work_model, work_clip, lora, float(vfx_lora_strength), float(vfx_lora_strength)
-                )
+        work_model_cw = None
+        try:
+            if vfx_lora_name and vfx_lora_name != "None" and abs(float(vfx_lora_strength)) > 1e-4:
+                lora_path = folder_paths.get_full_path("loras", vfx_lora_name)
+                if lora_path and os.path.isfile(lora_path):
+                    lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
+                    work_model, work_clip = comfy.sd.load_lora_for_models(
+                        work_model, work_clip, lora, float(vfx_lora_strength), float(vfx_lora_strength)
+                    )
+                    del lora
 
-        final_prompt = (prompt_input if prompt_input is not None and str(prompt_input).strip() else prompt) or ""
-        final_prompt = final_prompt.strip()
-        if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
-            if final_prompt and not final_prompt.lower().startswith("vfx_edit:"):
-                final_prompt = f"vfx_edit: {final_prompt}"
-            elif not final_prompt:
-                final_prompt = "vfx_edit:"
+            final_prompt = (prompt_input if prompt_input is not None and str(prompt_input).strip() else prompt) or ""
+            final_prompt = final_prompt.strip()
+            if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
+                if final_prompt and not final_prompt.lower().startswith("vfx_edit:"):
+                    final_prompt = f"vfx_edit: {final_prompt}"
+                elif not final_prompt:
+                    final_prompt = "vfx_edit:"
 
-        positive_base = _encode_prompt(work_clip, final_prompt)
-        negative_base = _encode_prompt(work_clip, "")
+            positive_base = _encode_prompt(work_clip, final_prompt)
+            negative_base = _encode_prompt(work_clip, "")
 
-        # 3. Draft & Target Resolution
-        target_up_w = _snap_dim(orig_w, 32)
-        target_up_h = _snap_dim(orig_h, 32)
+            # 3. Draft & Target Resolution
+            target_up_w = _snap_dim(orig_w, 32)
+            target_up_h = _snap_dim(orig_h, 32)
 
-        if draft_scale == "auto_960":
-            long_side = max(orig_w, orig_h)
-            scale_factor = min(1.0, 960.0 / float(long_side)) if long_side > 960 else 1.0
-        else:
-            scale_factor = float(draft_scale)
+            if draft_scale == "auto_960":
+                long_side = max(orig_w, orig_h)
+                scale_factor = min(1.0, 960.0 / float(long_side)) if long_side > 960 else 1.0
+            else:
+                scale_factor = float(draft_scale)
 
-        draft_w = _snap_dim(int(round(orig_w * scale_factor)), 32)
-        draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
+            draft_w = _snap_dim(int(round(orig_w * scale_factor)), 32)
+            draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
 
-        draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
-        draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if mask_apply_mode != "off" else None
+            draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
+            draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if mask_apply_mode != "off" else None
 
-        pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
-            edit_mode=edit_mode,
-            clip=work_clip,
-            prompt_text=final_prompt,
-            positive_base=positive_base,
-            negative_base=negative_base,
-            vae_video=vae_video,
-            vae_audio=vae_audio,
-            draft_video=draft_video,
-            fps=fps,
-            ref_image=ref_image,
-            sam_mask_draft=draft_mask,
-            mask_apply_mode=mask_apply_mode,
-        )
-
-        # 4. Native Context Windows
-        work_model_cw = _apply_native_context_windows(
-            work_model,
-            enabled=bool(enable_context_windows),
-            context_length=int(context_length),
-            context_overlap=int(context_overlap),
-            fuse_method=context_fuse_method,
-            freenoise=bool(context_freenoise),
-        )
-
-        # 5. Pass 1 Sampling (Draft)
-        _send_progress(unique_id, f"Sampling Pass 1 ({draft_w}x{draft_h})...", 0.42)
-        sampled_p1 = _sample_latent(
-            work_model_cw,
-            seed=int(noise_seed),
-            steps=int(steps),
-            cfg=float(cfg),
-            sampler_name=sampler_name,
-            scheduler=scheduler,
-            positive=pos_p1,
-            negative=neg_p1,
-            latent=latent_p1,
-            denoise=float(denoise),
-        )
-
-        video_latent, audio_latent = _separate_av_latent(sampled_p1)
-
-        # 6. Pass 2 Latent Upscale
-        need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
-        if need_upscale and latent_upscale_model is not None:
-            _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
-            up_video_latent = _upscale_video_latent(
-                video_latent,
-                upscale_model=latent_upscale_model,
+            pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
+                edit_mode=edit_mode,
+                clip=work_clip,
+                prompt_text=final_prompt,
+                positive_base=positive_base,
+                negative_base=negative_base,
                 vae_video=vae_video,
-                target_w=target_up_w,
-                target_h=target_up_h,
+                vae_audio=vae_audio,
+                draft_video=draft_video,
+                fps=fps,
+                ref_image=ref_image,
+                sam_mask_draft=draft_mask,
+                mask_apply_mode=mask_apply_mode,
             )
-            p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
-            sampled_p2 = _sample_latent(
+            # Release cloned CLIP as soon as conditioning is built
+            work_clip = None
+
+            # 4. Native Context Windows
+            work_model_cw = _apply_native_context_windows(
+                work_model,
+                enabled=bool(enable_context_windows),
+                context_length=int(context_length),
+                context_overlap=int(context_overlap),
+                fuse_method=context_fuse_method,
+                freenoise=bool(context_freenoise),
+            )
+            if work_model is not work_model_cw:
+                _release_cloned_patcher(work_model, model)
+            work_model = None
+
+            # 5. Pass 1 Sampling (Draft)
+            _send_progress(unique_id, f"Sampling Pass 1 ({draft_w}x{draft_h})...", 0.42)
+            sampled_p1 = _sample_latent(
                 work_model_cw,
-                seed=int(noise_seed) + 1,
-                steps=int(upscale_steps),
+                seed=int(noise_seed),
+                steps=int(steps),
                 cfg=float(cfg),
                 sampler_name=sampler_name,
                 scheduler=scheduler,
-                positive=positive_base,
-                negative=negative_base,
-                latent=p2_latent_in,
-                denoise=float(upscale_denoise),
+                positive=pos_p1,
+                negative=neg_p1,
+                latent=latent_p1,
+                denoise=float(denoise),
             )
-            # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
-            video_latent, _ = _separate_av_latent(sampled_p2)
+            pos_p1 = neg_p1 = latent_p1 = None
+
+            video_latent, audio_latent = _separate_av_latent(sampled_p1)
+            sampled_p1 = None
+
+            # 6. Pass 2 Latent Upscale
+            need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
+            if need_upscale and latent_upscale_model is not None:
+                _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
+                up_video_latent = _upscale_video_latent(
+                    video_latent,
+                    upscale_model=latent_upscale_model,
+                    vae_video=vae_video,
+                    target_w=target_up_w,
+                    target_h=target_up_h,
+                )
+                p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
+                up_video_latent = None
+                sampled_p2 = _sample_latent(
+                    work_model_cw,
+                    seed=int(noise_seed) + 1,
+                    steps=int(upscale_steps),
+                    cfg=float(cfg),
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    positive=positive_base,
+                    negative=negative_base,
+                    latent=p2_latent_in,
+                    denoise=float(upscale_denoise),
+                )
+                p2_latent_in = None
+                # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
+                video_latent, _ = _separate_av_latent(sampled_p2)
+                sampled_p2 = None
+
+            positive_base = negative_base = None
+        finally:
+            # Release cloned ModelPatchers & wrapper circular refs BEFORE VAE decode / Deflicker
+            _release_cloned_patcher(work_model_cw, model)
+            _release_cloned_patcher(work_model, model)
+            work_model_cw = None
+            work_model = None
+            work_clip = None
+            gc.collect()
 
         # 7. Decode & Restore Exact Original Size
         _send_progress(unique_id, "VAE decoding...", 0.82)
