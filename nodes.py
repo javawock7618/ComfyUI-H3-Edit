@@ -525,17 +525,18 @@ def _apply_native_context_windows(model, enabled: bool, context_length: int, con
 
 
 def _release_cloned_patcher(patcher, original_patcher):
-    """Break wrapper/context_handler circular references on temporary cloned ModelPatchers."""
+    """Break wrapper/context_handler circular references on temporary cloned ModelPatchers
+    without stripping keys (like 'transformer_options') required by ModelPatcher.__del__."""
     if patcher is None or patcher is original_patcher:
         return
     try:
         opts = getattr(patcher, "model_options", None)
         if isinstance(opts, dict):
             opts.pop("context_handler", None)
-            wrappers = opts.get("transformer_options")
-            if isinstance(wrappers, dict):
-                wrappers.clear()
-            opts.clear()
+            opts["transformer_options"] = {}
+            for k in list(opts.keys()):
+                if k != "transformer_options":
+                    opts.pop(k, None)
     except Exception:
         pass
     try:
