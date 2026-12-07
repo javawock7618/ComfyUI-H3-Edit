@@ -563,6 +563,24 @@ def _decode_manual_mask_rgba(data_url: str, target_h: int, target_w: int):
         return None, None
 
 
+def _strip_existing_context_wrappers(model):
+    """Returns a cloned ModelPatcher with any upstream context_handler or h3_context_chain_ccw removed."""
+    m = model.clone()
+    try:
+        if isinstance(getattr(m, "model_options", None), dict):
+            m.model_options.pop("context_handler", None)
+        wrappers_attr = getattr(m, "wrappers", None)
+        if isinstance(wrappers_attr, dict):
+            for wk in list(wrappers_attr.keys()):
+                if str(wk).lower().endswith("outer_sample") or "outer_sample" in str(wk).lower():
+                    wmap = wrappers_attr.get(wk)
+                    if isinstance(wmap, dict):
+                        wmap.pop("h3_context_chain_ccw", None)
+    except Exception:
+        pass
+    return m
+
+
 def _apply_native_context_windows(model, enabled: bool, context_length: int, context_overlap: int, fuse_method: str, freenoise: bool):
     """Applies MiniMax-H3 native Context Windows (17k+5 -> 5k+2 latent_t, STATIC_STANDARD) — NOT CCW."""
     if not enabled:
@@ -578,19 +596,7 @@ def _apply_native_context_windows(model, enabled: bool, context_length: int, con
     ctx_len_lat = _h3_video_latent_t(aligned_len)
     ctx_ov_lat = min(_h3_video_latent_t(aligned_ov), max(2, ctx_len_lat - 5))
 
-    m = model.clone()
-    try:
-        if isinstance(getattr(m, "model_options", None), dict):
-            m.model_options.pop("context_handler", None)
-        wrappers_attr = getattr(m, "wrappers", None)
-        if isinstance(wrappers_attr, dict):
-            for wk in list(wrappers_attr.keys()):
-                if str(wk).lower().endswith("outer_sample") or "outer_sample" in str(wk).lower():
-                    wmap = wrappers_attr.get(wk)
-                    if isinstance(wmap, dict):
-                        wmap.pop("h3_context_chain_ccw", None)
-    except Exception:
-        pass
+    m = _strip_existing_context_wrappers(model)
     try:
         schedule = cw.get_matching_context_schedule(cw.ContextSchedules.STATIC_STANDARD)
         fuse = cw.get_matching_fuse_method(fuse_method)
@@ -783,6 +789,94 @@ def _apply_h3_av_noise_mask(av_latent, sam_mask_bhw: torch.Tensor):
     return out
 
 
+def _inject_video_into_av_latent(av_latent, vae_video, video_bhwc: torch.Tensor):
+    """Encodes source video_bhwc [F, H, W, C] into the video stream of an H3 AV NestedTensor latent
+    so denoise < 1.0 and latent_mask preserve real source video structure instead of zeros."""
+    if vae_video is None or video_bhwc is None or not _is_nested_av_latent(av_latent):
+        return av_latent
+    try:
+        members = list(av_latent["samples"].unbind())
+        video_tmpl = members[0]
+        encoded = vae_video.encode(video_bhwc[:, :, :, :3])
+        if encoded.ndim == 4:
+            encoded = encoded.unsqueeze(0).movedim(1, 2)
+        tgt_t = video_tmpl.shape[-3]
+        if encoded.shape[-3] > tgt_t:
+            encoded = encoded[..., :tgt_t, :, :]
+        elif encoded.shape[-3] < tgt_t:
+            pad_t = video_tmpl[..., : tgt_t - encoded.shape[-3], :, :].to(encoded.device, encoded.dtype)
+            encoded = torch.cat([encoded, pad_t], dim=-3)
+        members[0] = encoded.to(device=video_tmpl.device, dtype=video_tmpl.dtype)
+        out = dict(av_latent)
+        out["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
+        return out
+    except Exception as e:
+        print(f"{LOG_PREFIX} Source video latent injection warning: {e}")
+        return av_latent
+
+
+def _compute_h3_window_schedule(total_frames: int, context_length: int, context_overlap: int):
+    """Computes exact MiniMax-H3 17k+5 (pixel) / 5k+2 (latent) aligned sliding windows.
+    Returns (padded_total_frames, total_lat_t, aligned_len, win_lat_t, windows)
+    where each window is (f0, f1, l0, l1)."""
+    aligned_len = _snap_h3_frames(max(22, int(context_length)))
+    k_w = max(1, (aligned_len - 5) // 17)
+    aligned_len = 17 * k_w + 5
+    win_lat_t = 5 * k_w + 2
+
+    aligned_ov = _snap_h3_frames(max(5, int(context_overlap)))
+    k_ov = min(max(0, (aligned_ov - 5) // 17), max(0, k_w - 1))
+    step_k = max(1, k_w - k_ov)
+
+    padded_total = _snap_h3_frames(max(aligned_len, int(total_frames)))
+    total_k = max(k_w, (padded_total - 5) // 17)
+    padded_total = 17 * total_k + 5
+    total_lat_t = 5 * total_k + 2
+
+    starts_k = []
+    cur = 0
+    while cur + k_w < total_k:
+        starts_k.append(cur)
+        cur += step_k
+    last_start = max(0, total_k - k_w)
+    if not starts_k or starts_k[-1] != last_start:
+        starts_k.append(last_start)
+
+    windows = []
+    for sk in starts_k:
+        f0 = 17 * sk
+        f1 = f0 + aligned_len
+        l0 = 5 * sk
+        l1 = l0 + win_lat_t
+        windows.append((f0, f1, l0, l1))
+
+    return padded_total, total_lat_t, aligned_len, win_lat_t, windows
+
+
+def _make_window_weights(length: int, left_ov: int, right_ov: int, fuse_method: str = "pyramid") -> torch.Tensor:
+    """Generates 1D fusion weights in (0, 1] for seamless overlap blending."""
+    length = max(1, int(length))
+    w = torch.ones(length, dtype=torch.float32)
+    if fuse_method == "flat" or length <= 1:
+        return w
+
+    def _ramp(n: int, ascending: bool) -> torch.Tensor:
+        t = torch.linspace(0.0, 1.0, n + 2, dtype=torch.float32)[1:-1]
+        if fuse_method == "pyramid":
+            r = 0.5 - 0.5 * torch.cos(math.pi * t)
+        else:
+            r = t
+        return r if ascending else r.flip(0)
+
+    lo = max(0, min(int(left_ov), length))
+    ro = max(0, min(int(right_ov), length))
+    if lo > 0:
+        w[:lo] = torch.minimum(w[:lo], _ramp(lo, ascending=True))
+    if ro > 0:
+        w[length - ro :] = torch.minimum(w[length - ro :], _ramp(ro, ascending=False))
+    return w.clamp(min=1e-3)
+
+
 def _build_h3_conditioning_and_latent(
     edit_mode: str,
     clip,
@@ -911,6 +1005,8 @@ def _build_h3_conditioning_and_latent(
             pos = res[0]
         if not _is_nested_av_latent(av_latent):
             av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
+        # Inject encoded source video into video latent stream (MiniMaxH3ReferenceToVideo returns zero latent)
+        av_latent = _inject_video_into_av_latent(av_latent, vae_video, draft_video)
 
     else:
         # latent_inpaint (No LoRA): encode source video into video stream of H3 AV NestedTensor latent
@@ -952,6 +1048,242 @@ def _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, n
         denoise=float(denoise),
     )
     return res[0]
+
+
+def _sample_refvideo_windowed(
+    model,
+    clip,
+    prompt_text: str,
+    positive_base,
+    negative_base,
+    vae_video,
+    vae_audio,
+    draft_video: torch.Tensor,
+    fps: float,
+    ref_image,
+    draft_mask,
+    mask_apply_mode: str,
+    context_length: int,
+    context_overlap: int,
+    context_fuse_method: str,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler_name: str,
+    scheduler: str,
+    denoise: float,
+    unique_id=None,
+):
+    """Window-aligned chunked RefVideo sampling for MiniMax-H3.
+    Slices ref_video_0 per 17k+5 / 5k+2 window so each context window conditions ONLY on its own
+    temporal slice instead of repeating frame 0, anchors continuity across overlap via MiniMaxH3AddGuide
+    + previous overlap latent, and fuses overlapping latents smoothly."""
+    orig_len, h, w, _ = draft_video.shape
+    padded_total, total_lat_t, aligned_len, win_lat_t, windows = _compute_h3_window_schedule(
+        orig_len, context_length, context_overlap
+    )
+
+    work_video = draft_video
+    work_mask = draft_mask
+    if padded_total > orig_len:
+        vpad = work_video[-1:].repeat(padded_total - orig_len, 1, 1, 1)
+        work_video = torch.cat([work_video, vpad], dim=0)
+        if work_mask is not None:
+            mpad = work_mask[-1:].repeat(padded_total - orig_len, 1, 1)
+            work_mask = torch.cat([work_mask, mpad], dim=0)
+
+    num_windows = len(windows)
+    stitch_blend_label = {
+        "pyramid": "cosine-fade",
+        "overlap-linear": "linear-fade",
+        "flat": "flat-avg",
+    }.get(str(context_fuse_method), str(context_fuse_method))
+    print(
+        f"{LOG_PREFIX} RefVideo Chunk Stitch: {num_windows} windows "
+        f"(total={padded_total}f/{total_lat_t}lat, win={aligned_len}f/{win_lat_t}lat, "
+        f"blend={stitch_blend_label})"
+    )
+
+    acc_v = None
+    acc_vw = None
+    orig_v_dtype = torch.float32
+
+    acc_a = None
+    acc_aw = None
+    orig_a_dtype = torch.float32
+    total_audio_t = max(1, int(round((padded_total / 24.0) * 40.0)))
+
+    prev_decoded_frames = None
+    prev_f0 = 0
+    prev_f1 = 0
+    _, addguide_cls = _find_node_class(["MiniMaxH3AddGuide"])
+
+    for w_idx, (f0, f1, l0, l1) in enumerate(windows):
+        prog = 0.28 + 0.34 * (float(w_idx) / float(max(1, num_windows)))
+        _send_progress(unique_id, f"Sampling RefVideo win {w_idx + 1}/{num_windows} ({w}x{h})...", prog)
+
+        win_video = work_video[f0:f1]
+        win_mask = work_mask[f0:f1] if work_mask is not None else None
+
+        win_pos, win_neg, win_latent = _build_h3_conditioning_and_latent(
+            edit_mode="refvideo_no_lora",
+            clip=clip,
+            prompt_text=prompt_text,
+            positive_base=positive_base,
+            negative_base=negative_base,
+            vae_video=vae_video,
+            vae_audio=vae_audio,
+            draft_video=win_video,
+            fps=fps,
+            ref_image=ref_image,
+            sam_mask_draft=None,
+            mask_apply_mode="off",
+        )
+
+        # Continuity anchor from previous window's overlap region
+        if w_idx > 0 and acc_v is not None and acc_vw is not None:
+            prev_l1 = windows[w_idx - 1][3]
+            ov_lat = max(0, min(l1, prev_l1) - l0)
+            if ov_lat > 0 and _is_nested_av_latent(win_latent):
+                try:
+                    members = list(win_latent["samples"].unbind())
+                    vt = members[0]
+                    prev_ov_v = (acc_v[:, :, l0 : l0 + ov_lat, :, :] / acc_vw[:, :, l0 : l0 + ov_lat, :, :].clamp(min=1e-6))
+                    vt_new = vt.clone()
+                    vt_new[:, :, :ov_lat, :, :] = prev_ov_v.to(device=vt.device, dtype=vt.dtype)
+                    members[0] = vt_new
+                    win_latent = dict(win_latent)
+                    win_latent["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
+                except Exception as e:
+                    print(f"{LOG_PREFIX} RefVideo overlap latent init warning: {e}")
+
+            if addguide_cls is not None and prev_decoded_frames is not None:
+                ov_f = max(0, prev_f1 - f0)
+                rel_start = max(0, f0 - prev_f0)
+                avail_f = max(0, int(prev_decoded_frames.shape[0]) - rel_start)
+                guide_len = 22 if (ov_f >= 22 and avail_f >= 22) else (5 if (ov_f >= 5 and avail_f >= 5) else 0)
+                if guide_len > 0:
+                    guide_clip = prev_decoded_frames[rel_start : rel_start + guide_len]
+                    if guide_clip.shape[1] != h or guide_clip.shape[2] != w:
+                        guide_clip = _resize_images(guide_clip, w, h)
+                    try:
+                        ag_res = _call_comfy_node(
+                            addguide_cls,
+                            positive=win_pos,
+                            latent=win_latent,
+                            vae=vae_video,
+                            audio_vae=vae_audio,
+                            image=guide_clip,
+                            frame_idx=0,
+                            strength=0.85,
+                        )
+                        if len(ag_res) >= 3:
+                            win_pos, win_neg, win_latent = ag_res[0], ag_res[1], ag_res[2]
+                        elif len(ag_res) == 2:
+                            win_pos = ag_res[0]
+                            if _is_nested_av_latent(ag_res[1]):
+                                win_latent = ag_res[1]
+                            else:
+                                win_neg = ag_res[1]
+                        elif len(ag_res) == 1:
+                            win_pos = ag_res[0]
+                    except Exception as e:
+                        print(f"{LOG_PREFIX} RefVideo overlap AddGuide warning: {e}")
+                prev_decoded_frames = None
+
+        # Apply latent noise mask if requested
+        if win_mask is not None and mask_apply_mode in ("latent_mask", "both"):
+            win_latent = _apply_h3_av_noise_mask(win_latent, win_mask)
+
+        sampled_win = _sample_latent(
+            model,
+            seed=int(seed),
+            steps=int(steps),
+            cfg=float(cfg),
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            positive=win_pos,
+            negative=win_neg,
+            latent=win_latent,
+            denoise=float(denoise),
+        )
+        win_pos = win_neg = win_latent = None
+
+        win_v_lat, win_a_lat = _separate_av_latent(sampled_win)
+        sampled_win = None
+
+        # Decode tail of this window for next window's AddGuide continuity anchor
+        prev_decoded_frames = None
+        if w_idx < num_windows - 1 and addguide_cls is not None:
+            try:
+                prev_decoded_frames = _decode_video_latent(vae_video, win_v_lat)
+                prev_f0, prev_f1 = f0, f1
+            except Exception as e:
+                print(f"{LOG_PREFIX} RefVideo overlap decode warning: {e}")
+                prev_decoded_frames = None
+
+        # Accumulate video latent with overlap weights
+        wv = win_v_lat["samples"].detach().cpu()
+        orig_v_dtype = wv.dtype
+        wv_f32 = wv.float()
+        expect_t = l1 - l0
+        if wv_f32.shape[2] > expect_t:
+            wv_f32 = wv_f32[:, :, :expect_t, :, :]
+        elif wv_f32.shape[2] < expect_t:
+            pad_t = wv_f32[:, :, -1:, :, :].repeat(1, 1, expect_t - wv_f32.shape[2], 1, 1)
+            wv_f32 = torch.cat([wv_f32, pad_t], dim=2)
+
+        if acc_v is None:
+            b, c, _, lh, lw = wv_f32.shape
+            acc_v = torch.zeros((b, c, total_lat_t, lh, lw), dtype=torch.float32)
+            acc_vw = torch.zeros((1, 1, total_lat_t, 1, 1), dtype=torch.float32)
+
+        left_ov_lat = max(0, windows[w_idx - 1][3] - l0) if w_idx > 0 else 0
+        right_ov_lat = max(0, l1 - windows[w_idx + 1][2]) if w_idx < num_windows - 1 else 0
+        w_v1d = _make_window_weights(expect_t, left_ov_lat, right_ov_lat, context_fuse_method).view(1, 1, expect_t, 1, 1)
+        acc_v[:, :, l0:l1, :, :] += wv_f32 * w_v1d
+        acc_vw[:, :, l0:l1, :, :] += w_v1d
+        del wv, wv_f32, win_v_lat
+
+        # Accumulate audio latent with overlap weights
+        if win_a_lat is not None and isinstance(win_a_lat.get("samples"), torch.Tensor):
+            wa = win_a_lat["samples"].detach().cpu()
+            orig_a_dtype = wa.dtype
+            wa_f32 = wa.float()
+            wa_t = wa_f32.shape[-1]
+            if acc_a is None:
+                a_shape = list(wa_f32.shape)
+                a_shape[-1] = total_audio_t
+                acc_a = torch.zeros(a_shape, dtype=torch.float32)
+                aw_shape = [1] * (wa_f32.ndim - 1) + [total_audio_t]
+                acc_aw = torch.zeros(aw_shape, dtype=torch.float32)
+            a0 = max(0, min(total_audio_t - 1, int(round((f0 / float(padded_total)) * total_audio_t))))
+            a1 = min(total_audio_t, a0 + wa_t)
+            use_at = a1 - a0
+            if use_at > 0:
+                left_ov_a = int(round((left_ov_lat / float(max(1, expect_t))) * use_at))
+                right_ov_a = int(round((right_ov_lat / float(max(1, expect_t))) * use_at))
+                w_a1d = _make_window_weights(use_at, left_ov_a, right_ov_a, context_fuse_method)
+                w_a = w_a1d.view(*([1] * (wa_f32.ndim - 1)), use_at)
+                acc_a[..., a0:a1] += wa_f32[..., :use_at] * w_a
+                acc_aw[..., a0:a1] += w_a
+            del wa, wa_f32, win_a_lat
+
+    prev_decoded_frames = None
+    dev = comfy.model_management.intermediate_device()
+
+    final_v = (acc_v / acc_vw.clamp(min=1e-6)).to(device=dev, dtype=orig_v_dtype)
+    target_orig_lat_t = _h3_video_latent_t(_snap_h3_frames(orig_len))
+    if final_v.shape[2] > target_orig_lat_t:
+        final_v = final_v[:, :, :target_orig_lat_t, :, :]
+    video_latent = {"samples": final_v}
+
+    audio_latent = None
+    if acc_a is not None and acc_aw is not None:
+        final_a = (acc_a / acc_aw.clamp(min=1e-6)).to(device=dev, dtype=orig_a_dtype)
+        audio_latent = {"samples": final_a}
+
+    return video_latent, audio_latent
 
 
 def _separate_av_latent(latent):
@@ -1310,54 +1642,110 @@ class ComfyUIH3Edit:
             draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
             draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_any_mask) else None
 
-            pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
-                edit_mode=edit_mode,
-                clip=work_clip,
-                prompt_text=final_prompt,
-                positive_base=positive_base,
-                negative_base=negative_base,
-                vae_video=vae_video,
-                vae_audio=vae_audio,
-                draft_video=draft_video,
-                fps=fps,
-                ref_image=ref_image,
-                sam_mask_draft=draft_mask,
-                mask_apply_mode=mask_apply_mode,
+            aligned_ctx_len = _snap_h3_frames(max(22, int(context_length)))
+            use_windowed_refvideo = (
+                edit_mode == "refvideo_no_lora"
+                and bool(enable_context_windows)
+                and draft_video.shape[0] > aligned_ctx_len
             )
-            # Release cloned CLIP as soon as conditioning is built
-            work_clip = None
 
-            # 4. Native Context Windows
-            work_model_cw = _apply_native_context_windows(
-                work_model,
-                enabled=bool(enable_context_windows),
-                context_length=int(context_length),
-                context_overlap=int(context_overlap),
-                fuse_method=context_fuse_method,
-                freenoise=bool(context_freenoise),
-            )
-            if work_model is not work_model_cw:
-                _release_cloned_patcher(work_model, model)
-            work_model = None
+            if use_windowed_refvideo:
+                # Strip any upstream Context Windows / CCW wrapper so Pass 1 does not double-split
+                win_model = _strip_existing_context_wrappers(work_model)
+                if work_model is not win_model:
+                    _release_cloned_patcher(work_model, model)
+                work_model = win_model
 
-            # 5. Pass 1 Sampling (Draft)
-            _send_progress(unique_id, f"Sampling Pass 1 ({draft_w}x{draft_h})...", 0.42)
-            sampled_p1 = _sample_latent(
-                work_model_cw,
-                seed=int(noise_seed),
-                steps=int(steps),
-                cfg=float(cfg),
-                sampler_name=sampler_name,
-                scheduler=scheduler,
-                positive=pos_p1,
-                negative=neg_p1,
-                latent=latent_p1,
-                denoise=float(denoise),
-            )
-            pos_p1 = neg_p1 = latent_p1 = None
+                # 4 & 5. Window-aligned RefVideo sampling (slices ref_video_0 per window to prevent length repetition)
+                video_latent, audio_latent = _sample_refvideo_windowed(
+                    model=work_model,
+                    clip=work_clip,
+                    prompt_text=final_prompt,
+                    positive_base=positive_base,
+                    negative_base=negative_base,
+                    vae_video=vae_video,
+                    vae_audio=vae_audio,
+                    draft_video=draft_video,
+                    fps=fps,
+                    ref_image=ref_image,
+                    draft_mask=draft_mask,
+                    mask_apply_mode=mask_apply_mode,
+                    context_length=int(context_length),
+                    context_overlap=int(context_overlap),
+                    context_fuse_method=context_fuse_method,
+                    seed=int(noise_seed),
+                    steps=int(steps),
+                    cfg=float(cfg),
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    denoise=float(denoise),
+                    unique_id=unique_id,
+                )
+                work_clip = None
 
-            video_latent, audio_latent = _separate_av_latent(sampled_p1)
-            sampled_p1 = None
+                # Prepare native Context Windows on work_model_cw ONLY if Pass 2 Latent Upscale will run
+                need_upscale_p2 = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h) and (latent_upscale_model is not None)
+                if need_upscale_p2:
+                    work_model_cw = _apply_native_context_windows(
+                        work_model,
+                        enabled=bool(enable_context_windows),
+                        context_length=int(context_length),
+                        context_overlap=int(context_overlap),
+                        fuse_method=context_fuse_method,
+                        freenoise=bool(context_freenoise),
+                    )
+                    if work_model is not work_model_cw:
+                        _release_cloned_patcher(work_model, model)
+                    work_model = None
+            else:
+                pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
+                    edit_mode=edit_mode,
+                    clip=work_clip,
+                    prompt_text=final_prompt,
+                    positive_base=positive_base,
+                    negative_base=negative_base,
+                    vae_video=vae_video,
+                    vae_audio=vae_audio,
+                    draft_video=draft_video,
+                    fps=fps,
+                    ref_image=ref_image,
+                    sam_mask_draft=draft_mask,
+                    mask_apply_mode=mask_apply_mode,
+                )
+                # Release cloned CLIP as soon as conditioning is built
+                work_clip = None
+
+                # 4. Native Context Windows
+                work_model_cw = _apply_native_context_windows(
+                    work_model,
+                    enabled=bool(enable_context_windows),
+                    context_length=int(context_length),
+                    context_overlap=int(context_overlap),
+                    fuse_method=context_fuse_method,
+                    freenoise=bool(context_freenoise),
+                )
+                if work_model is not work_model_cw:
+                    _release_cloned_patcher(work_model, model)
+                work_model = None
+
+                # 5. Pass 1 Sampling (Draft)
+                _send_progress(unique_id, f"Sampling Pass 1 ({draft_w}x{draft_h})...", 0.42)
+                sampled_p1 = _sample_latent(
+                    work_model_cw,
+                    seed=int(noise_seed),
+                    steps=int(steps),
+                    cfg=float(cfg),
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    positive=pos_p1,
+                    negative=neg_p1,
+                    latent=latent_p1,
+                    denoise=float(denoise),
+                )
+                pos_p1 = neg_p1 = latent_p1 = None
+
+                video_latent, audio_latent = _separate_av_latent(sampled_p1)
+                sampled_p1 = None
 
             # 6. Pass 2 Latent Upscale
             need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)

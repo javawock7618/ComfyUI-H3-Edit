@@ -1,93 +1,137 @@
 # ComfyUI-H3-Edit
 
-[日本語版 README はこちら](./README.ja.md)
+**English** | [日本語](README.ja.md)
 
-An all-in-one **MiniMax-H3** video editing custom node for ComfyUI. Load and trim videos on a filmstrip timeline, preview and track **native SAM 3.1** masks in real time, apply the built-in `vfx_edit` LoRA with `MiniMaxH3AddGuide`, run **native Context Windows** (`STATIC_STANDARD`), upscale drafts back to original resolution via `MiniMaxH3LatentUpscaleWithModel`, deflicker with `VideoDeflicker`, and splice the edited range seamlessly back into the full source video — all inside a single compact 2-column UI compatible with both **Nodes 1.0** and **Nodes 2.0**.
-
-> *This custom node was created with **Gemini**.*
+An all-in-one **MiniMax-H3** video editing custom node for ComfyUI featuring an interactive filmstrip timeline trimmer, native **SAM 3.1** segmentation & tracking, **Manual Mask Paint (`Edit Mask`)**, built-in Edit LoRA loading, **Native Context Windows** & **RefVideo Chunk Stitch**, Pass 2 Latent Upscale, VideoDeflicker, and seamless full-video splice-back.
 
 ---
 
-## Features
+## What's New in v0.1.5
 
-* **Interactive Video Loader & Filmstrip Trim Bar**
-  * Load videos via **Load Video** or drag-and-drop directly onto the preview stage.
-  * Dedicated filmstrip timeline with zoom (`-` / `1.0x` / `+`), thumbnail toggle (`ON` / `OFF`), `All` reset, `Shift+Click` edge snap, playback controls (`▶ / ⏸`), seek bar, mute, and volume slider.
-  * Automatic alignment to MiniMax-H3's `17k + 5` frame grid during generation (`Snap 17k+5`), trimmed cleanly back to the exact selected range after decode.
-* **Real-Time Native SAM 3.1 Masking**
-  * Uses ComfyUI's native SAM 3.1 pipeline (`CheckpointLoaderSimple` → `CLIPTextEncode` → `SAM3_VideoTrack` → `SAM3_TrackToMask`).
-  * **🎯 Preview** segments the current frame instantly; **🎬 Track** tracks across the trimmed range and caches masks for zero-recompute execution; **✕** clears both the mask and SAM prompt.
-  * **SAM Threshold** (`0.05–0.99`, default `0.50`), plus real-time preview for **Mask Grow**, **Mask Blur**, **Mask Invert**, and overlay opacity.
-  * Mask application modes: `post_composite` (recommended for natural lighting/shadows), `latent_mask`, `both`, or `off`.
-* **3 Editing Pipelines & Built-In Edit LoRA**
-  * `addguide_edit` *(default)*: Injects source video via `MiniMaxH3AddGuide` (`frame_idx=0`) with built-in Edit LoRA selection (e.g., [Alissonerdx/Minimax-H3-ComfyUI](https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI) `vfx_edit` LoRA) and automatic `vfx_edit:` prefixing. Also supports optional `ref_image` for First-Frame-Propagate (FFP) workflows.
-  * `refvideo_no_lora`: Reference-video editing via `MiniMaxH3ReferenceToVideo` without LoRA.
-  * `latent_inpaint`: Mask-guided latent inpainting without LoRA.
-  * External `prompt_input` socket automatically overrides and grays out the in-node Edit Prompt box when connected.
-* **Native Context Windows + Draft-to-Full Latent Upscale + Deflicker**
-  * Applies ComfyUI's native `IndexListContextHandler` (`STATIC_STANDARD`, `pyramid` / `overlap-linear` / `flat`, `FreeNoise`) with MiniMax-H3 native defaults (`length = 124`, `overlap = 39`) — not CCW.
-  * Draft generation (`auto_960`, `0.5`, `0.67`, `0.75`, `1.0`) followed by Pass 2 `MiniMaxH3LatentUpscaleWithModel` back to original video resolution using clean pre-AddGuide conditioning (default `upscale_denoise = 0.30`).
-  * Built-in `VideoDeflicker` (default `1.00`, auto-skipped when `optical_flow_model` is unconnected).
-  * `splice_full_video` seamlessly splices the edited range back into the original full-length video and audio, or select `edited_segment_only`.
-* **Compact 2-Column Smart UI**
-  * Collapsible I/O slots (`▾ I/O` / `▸ I/O`) with live connection counts.
-  * Folder-style settings tabs (`Edit / Mask`, `Sampler / Ctx`, `Up / Out`), horizontal drag numeric inputs, native-style 32-bit seed shuffle toggle, and full English tooltips.
+### 1. Manual Mask Paint Mode (`Edit Mask`) & SAM 3.1 Hybrid Refinement
+- **Inline Paint Toolbar**: Toggle **`Edit Mask`** directly on the preview bar to draw or erase masks right over any video frame.
+- **Brush & Eraser Tools**:
+  - **`Brush`**: Paint custom mask regions from scratch (without needing SAM 3.1) or expand existing SAM 3.1 masks.
+  - **`Eraser`**: Erase manual strokes or carve out unwanted regions directly from a SAM 3.1 preview/tracked mask.
+  - **Brush Diameter (`Size`)**: Adjustable from `4` to `140` px with a zoom-compensated live cursor ring on the preview stage.
+  - **Undo (`↶`) & Clear Paint (`Trash`)**: Step backward up to 20 strokes, or clear manual paint strokes while keeping your SAM 3.1 mask intact.
+- **Unified Real-Time Mask Preview**: Manual paint strokes feed into the exact same live preview pipeline as SAM 3.1—supporting red translucent overlay, `Mask: ON/OFF`, `Op` (opacity), `Mask Grow`, `Mask Blur`, and `Mask Invert`.
+- **Workflow Persistence**: Painted masks are automatically serialized inside the node state and restored when reloading or duplicating workflows.
+
+### 2. RefVideo Chunk Stitch (`refvideo_no_lora` Long-Video Context)
+- **Eliminates Frame-0 Repetition**: When using `Edit Mode = refvideo_no_lora` with `Enable Ctx = ON` on videos longer than `Ctx Length`, `ComfyUI-H3-Edit` now slices `ref_video_0` per H3-aligned (`17k+5` frame / `5k+2` latent) window instead of feeding the entire reference video from frame 0 into every window.
+- **Anchored Continuity & Crossfade Stitching**: Carries over the overlap latent and anchors each subsequent window via `MiniMaxH3AddGuide`, then blends overlapping regions smoothly.
+- **Context-Aware UI Labels**: When `refvideo_no_lora` is selected, the `Fuse Method` selector displays **`cosine-fade`**, **`linear-fade`**, and **`flat-avg`** to clearly distinguish RefVideo Chunk Stitch blending from native step-wise Context Windows (`pyramid` / `overlap-linear` / `flat`).
+
+### 3. SAM 3.1 Threshold Input & Range Fixes
+- Aligned `SAM Threshold` to `0.00–1.00` (`step 0.01`) to match native `SAM3_VideoTrack`.
+- Fixed horizontal scrub dragging, click-to-select text input, and `0.0` threshold handling in `/h3_edit/sam3_preview` and `/h3_edit/sam3_track`.
+
+---
+
+## Key Features
+
+- **All-in-One Smart Node UI**:
+  - Compatible with both **ComfyUI Nodes 2.0 (Frontend 1.61+)** and **Classic Nodes 1.0** canvas.
+  - Built-in **Collapsible I/O (`▾ I/O`)** button to hide unused sockets and save graph space without disconnecting wires.
+- **Interactive Filmstrip Timeline Trimmer**:
+  - Drag/drop or browse (`📂 Load Video`) MP4, MOV, or WEBM files directly into the node.
+  - Visual filmstrip thumbnails with zoom (`0.5x–4.0x`), trim handles, seek slider, audio mute/volume controls, and automatic frame count preview snapped to MiniMax-H3's **`17k+5`** grid (`5, 22, 39, 56, 73, 90, 107, 124, ...`).
+- **Three Built-in Editing Pipelines**:
+  - `addguide_edit` *(Recommended)*: Injects the source video via `MiniMaxH3AddGuide` (`frame_idx=0`) with built-in Edit LoRA support and automatic `vfx_edit:` prompt prefixing.
+  - `refvideo_no_lora`: Uses `MiniMaxH3ReferenceToVideo` without LoRA (automatically switches to **RefVideo Chunk Stitch** when longer than `Ctx Length`).
+  - `latent_inpaint`: Encodes the source video directly into the AV latent and applies the spatial-temporal `noise_mask`.
+- **Two-Pass Draft → Latent Upscale Pipeline**:
+  - **Pass 1 (Draft)**: Samples at `auto_960` (caps long edge at 960 px) or custom scale (`0.5`–`1.0`) for fast iteration.
+  - **Pass 2 (Refine)**: Upscales video latents back to original resolution via `MiniMaxH3LatentUpscaleWithModel` and refines details while preserving clean Pass 1 audio.
+- **Post-Processing & Full-Video Splice-Back**:
+  - Optional `VideoDeflicker` pass when `optical_flow_model` is connected.
+  - `Mask Apply` modes: `post_composite` (natural lighting composite), `latent_mask`, `both`, or `off`.
+  - `Output Scope`: `splice_full_video` (seamlessly splices the edited segment back into the full original video) or `edited_segment_only`.
 
 ---
 
 ## Installation
 
-### Via ComfyUI Registry / ComfyUI-Manager
+### Option 1: ComfyUI Manager / Comfy Registry
+Search for **`ComfyUI-H3-Edit`** (`comfyui-h3-edit`) in ComfyUI Manager and click **Install**, then restart ComfyUI.
 
-Search for **`ComfyUI-H3-Edit`** in ComfyUI-Manager or install via `comfy-cli`:
-
-```bash
-comfy node registry-install comfyui-h3-edit
-```
-
-### Manual Installation
-
+### Option 2: Manual Git Clone
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/javawock7618/ComfyUI-H3-Edit.git
 cd ComfyUI-H3-Edit
 pip install -r requirements.txt
 ```
+Restart ComfyUI after installation.
 
-Restart ComfyUI and hard-reload your browser (`Ctrl + F5`).
-
----
-
-## Quick Usage
-
-1. Add **`ComfyUI-H3-Edit`** (`ComfyUI-H3-Edit` category) and connect your MiniMax-H3 `model`, `clip`, `vae_video`, and `vae_audio` (plus optional `latent_upscale_model`, `optical_flow_model`, `ref_image`, or `prompt_input`).
-2. Drop a video onto the preview stage (or click **Load Video**) and drag the blue trim handles on the filmstrip to select the range to edit.
-3. In the **`Edit / Mask`** tab:
-   * Select your `vfx_edit` LoRA under **Edit LoRA** (in `addguide_edit` mode).
-   * *(Optional)* Select a native **SAM 3.1 Ckpt**, enter a target in the SAM prompt box (e.g. `person`, `jacket`), click **🎯 Preview** to check a frame or **🎬 Track** to track the trimmed range, and fine-tune **SAM Threshold**, **Mask Grow**, and **Mask Blur**.
-4. Enter your edit instruction in **Edit Prompt** (or connect `prompt_input`), then queue the prompt.
+> **Note**: This node orchestrates ComfyUI's native MiniMax-H3 nodes (`MiniMaxH3ReferenceToVideo`, `MiniMaxH3AddGuide`, `MiniMaxH3LatentUpscaleWithModel`, `EmptyMiniMaxH3LatentAV`) and native SAM 3.1 nodes (`SAM3_VideoTrack`, `SAM3_TrackToMask`). Make sure your ComfyUI installation is up to date.
 
 ---
 
-## Inputs & Outputs
+## Node Inputs & Outputs
 
-* **Required Inputs:** `model`, `clip`, `vae_video`, `vae_audio`
-* **Optional Inputs:** `prompt_input`, `ref_image`, `latent_upscale_model`, `optical_flow_model`
-* **Outputs:**
-  * `images` (`IMAGE`): Full spliced video (or edited segment only, depending on `Output Scope`)
-  * `audio` (`AUDIO`): Original audio (`keep_original`), H3 generated audio (`generated_h3`), or `None` (`mute`)
-  * `mask` (`MASK`): Processed SAM 3.1 mask aligned to `images`
-  * `edited_segment` (`IMAGE`): Edited range frames only
-  * `fps` (`FLOAT`): Source video frame rate
+### Required Sockets
+| Socket | Type | Description |
+| :--- | :--- | :--- |
+| `model` | `MODEL` | MiniMax-H3 base diffusion model. |
+| `clip` | `CLIP` | MiniMax-H3 text encoder. |
+| `vae_video` | `VAE` | MiniMax-H3 Video VAE. |
+| `vae_audio` | `VAE` | MiniMax-H3 Audio VAE. |
+
+### Optional Sockets
+| Socket | Type | Description |
+| :--- | :--- | :--- |
+| `prompt_input` | `STRING` | External prompt override (disables the built-in Edit Prompt box while connected). |
+| `ref_image` | `IMAGE` | Optional reference image (e.g., an edited keyframe for FFP workflows). |
+| `latent_upscale_model` | `LATENT_UPSCALE_MODEL` | MiniMax-H3 latent upscale model for Pass 2 high-res refinement. |
+| `optical_flow_model` | `*` | Optical flow model for `VideoDeflicker` (auto-skipped if unconnected). |
+
+### Outputs
+| Output | Type | Description |
+| :--- | :--- | :--- |
+| `images` | `IMAGE` | Full video with the edited segment spliced back (or edited segment only, depending on `Output Scope`). |
+| `audio` | `AUDIO` | Original video audio, H3-generated audio, or `None` when muted. |
+| `mask` | `MASK` | Processed mask sequence aligned to the output frames. |
+| `edited_segment` | `IMAGE` | The edited trimmed segment only (before splicing into the full video). |
+| `fps` | `FLOAT` | Source video frame rate. |
 
 ---
 
-## Included Workflow
+## UI Settings Reference
 
-* **`workflows/ComfyUI-H3-Edit.json`**: Example workflow wired with MiniMax-H3 loaders (Model / CLIP / Video & Audio VAE / Latent Upscale Model / Optical Flow), optional `llama.cpp` prompt enhancer (`prompt_input`), `ComfyUI-H3-Edit`, and `jvX_PreviewVideo`.
+### 1. `Edit / Mask` Tab
+- **Edit Mode**: `addguide_edit` / `refvideo_no_lora` / `latent_inpaint`
+- **Edit LoRA & LoRA Str**: Built-in LoRA selector and strength (`0.00–2.00`, active in `addguide_edit`).
+- **SAM 3.1 Ckpt & SAM Threshold**: Native SAM 3.1 checkpoint and detection score threshold (`0.00–1.00`).
+- **Mask Apply**: `post_composite` / `latent_mask` / `both` / `off`
+- **Mask Grow / Mask Blur / Mask Invert**: Live morphological expansion/shrinkage (`-64` to `+64` px), Gaussian edge feathering (`0.0–64.0`), and mask inversion.
+
+### 2. `Sampler / Ctx` Tab
+- **Draft Scale**: `auto_960` / `0.5` / `0.67` / `0.75` / `1.0`
+- **Sampler / Scheduler / Steps / CFG / Denoise / Seed**: Pass 1 sampling controls with randomize/fixed toggle.
+- **Enable Ctx / Ctx Length / Ctx Overlap / Fuse Method / FreeNoise**:
+  - Uses ComfyUI native `STATIC_STANDARD` (`dim=2`) Context Windows for `addguide_edit`, `latent_inpaint`, and Pass 2 Refine.
+  - Uses **RefVideo Chunk Stitch** (`cosine-fade` / `linear-fade` / `flat-avg`) for long `refvideo_no_lora` segments.
+
+### 3. `Up / Out` Tab
+- **Latent Upscale / Up Steps / Up Denoise**: Pass 2 latent upscaling and refinement settings.
+- **Deflicker / Deflicker Str**: Temporal deflickering strength (`0.00–1.00`).
+- **Audio Mode**: `keep_original` / `generated_h3` / `mute`
+- **Output Scope**: `splice_full_video` / `edited_segment_only`
+- **Snap 17k+5**: Automatically pads trimmed segments to MiniMax-H3's `17k+5` frame grid during generation and trims back cleanly afterward.
 
 ---
 
-## License
+## Changelog
 
-GNU General Public License v3.0 — see [LICENSE](./LICENSE).
+- **v0.1.5**
+  - Added **Manual Mask Paint Mode (`Edit Mask`)** with `Brush`, `Eraser`, `Size`, `Undo`, and `Clear` tools, supporting both standalone painting and SAM 3.1 mask refinement.
+  - Added **RefVideo Chunk Stitch** for long `refvideo_no_lora` segments to prevent frame-0 repetition across context windows, with dynamic UI labels (`cosine-fade` / `linear-fade` / `flat-avg`).
+  - Fixed `SAM Threshold` number box scrubbing, text selection, and `0.0` threshold handling.
+- **v0.1.3 – v0.1.4**
+  - Improved custom number box pointer capture and mask overlay rendering performance.
+- **v0.1.2**
+  - Fixed `Mask Invert` behavior when no SAM target is active, isolated HTTP SAM preview progress from node UI progress bars, and hardened Nodes 2.0 I/O collapse & Ctrl+C duplication safety.
+- **v0.1.0**
+  - Initial release of `ComfyUI-H3-Edit`.

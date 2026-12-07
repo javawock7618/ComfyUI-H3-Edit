@@ -2300,7 +2300,8 @@ function createH3EditUI(node) {
     const tipCwEn = "Enable ComfyUI native Context Windows (STATIC_STANDARD, not CCW)";
     const tipCwLen = "Native H3 context window length in frames (17k+5 grid, default 124 = 37 lat)";
     const tipCwOv = "Native H3 context window overlap in frames (17k+5 grid, default 39 = 12 lat)";
-    const tipCwFuse = "Overlap blending method (pyramid / overlap-linear / flat)";
+    const tipCwFuse = "Overlap blending method for native Context Windows (pyramid / overlap-linear / flat)";
+    const tipCwFuseRef = "RefVideo Chunk Stitch overlap crossfade curve (cosine-fade / linear-fade / flat-avg)";
     const tipCwFree = "Enable FreeNoise for improved temporal consistency across windows";
 
     const selDraft = makeSelect(getWidget("draft_scale"), ["auto_960", "0.5", "0.67", "0.75", "1.0"], tipDraft);
@@ -2494,6 +2495,18 @@ function createH3EditUI(node) {
         selDraft.value = String(getWidget("draft_scale")?.value ?? "auto_960");
         selSampler.value = String(getWidget("sampler_name")?.value ?? selSampler.value);
         selSched.value = String(getWidget("scheduler")?.value ?? selSched.value);
+        const isRefVideoMode = mode === "refvideo_no_lora";
+        const fuseLabelMap = isRefVideoMode
+            ? { pyramid: "cosine-fade", "overlap-linear": "linear-fade", flat: "flat-avg" }
+            : { pyramid: "pyramid", "overlap-linear": "overlap-linear", flat: "flat" };
+        for (const opt of selCwFuse.options) {
+            if (Object.prototype.hasOwnProperty.call(fuseLabelMap, opt.value)) {
+                opt.textContent = fuseLabelMap[opt.value];
+            }
+        }
+        const activeFuseTip = isRefVideoMode ? tipCwFuseRef : tipCwFuse;
+        selCwFuse.title = activeFuseTip;
+        rCwFuse.title = activeFuseTip;
         selCwFuse.value = String(getWidget("context_fuse_method")?.value ?? "pyramid");
         chkCwFree.checked = Boolean(getWidget("context_freenoise")?.value);
         selAudio.value = String(getWidget("audio_mode")?.value ?? "keep_original");
