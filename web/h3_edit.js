@@ -4,7 +4,7 @@ import { api } from "../../scripts/api.js";
 const EXT_NAME = "ComfyUI.H3Edit";
 const TARGET_NODE = "ComfyUIH3Edit";
 const PROP_KEY = "h3EditState";
-const STYLE_ID = "h3ed-smart-ui-style-v14";
+const STYLE_ID = "h3ed-smart-ui-style-v16";
 
 const HIDDEN_WIDGET_NAMES = [
     "edit_mode",
@@ -348,6 +348,15 @@ function injectStylesOnce() {
             font-size: 10px;
             white-space: nowrap;
         }
+        .h3ed-btn-ico {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+            line-height: 1.2;
+            min-height: 20px;
+            box-sizing: border-box;
+        }
         .h3ed-btn:hover { background: #2b3950; }
         .h3ed-btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .h3ed-io-btn {
@@ -439,6 +448,18 @@ function injectStylesOnce() {
             color: #38bdf8;
             border-color: #38bdf8;
         }
+        .h3ed-btn.active-paint {
+            background: #be123c;
+            border-color: #fb7185;
+            color: #fff;
+            font-weight: 600;
+        }
+        .h3ed-btn.active-tool {
+            background: #1d4ed8;
+            border-color: #60a5fa;
+            color: #fff;
+            font-weight: 600;
+        }
     `;
     document.head.appendChild(st);
 }
@@ -474,6 +495,10 @@ function defaultState() {
         slotsCollapsed: false,
         volume: 1.0,
         muted: false,
+        paintMode: false,
+        paintTool: "brush",
+        brushSize: 28,
+        manualMaskPng: "",
     };
 }
 
@@ -496,6 +521,10 @@ function normalizeState(raw) {
         slotsCollapsed: Boolean(raw.slotsCollapsed),
         volume: clamp(Number(raw.volume ?? 1.0), 0.0, 1.0),
         muted: Boolean(raw.muted),
+        paintMode: Boolean(raw.paintMode),
+        paintTool: raw.paintTool === "eraser" ? "eraser" : "brush",
+        brushSize: clamp(Math.round(Number(raw.brushSize ?? 28) || 28), 4, 140),
+        manualMaskPng: typeof raw.manualMaskPng === "string" ? raw.manualMaskPng : "",
     };
 }
 
@@ -1278,6 +1307,10 @@ function makeRow(label, controlEl, tip = "") {
 }
 
 const SHUFFLE_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>`;
+const BRUSH_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z"></path><path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7"></path></svg>`;
+const ERASER_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path><path d="M22 21H7"></path><path d="m5 11 9 9"></path></svg>`;
+const UNDO_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>`;
+const TRASH_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>`;
 
 function createH3EditUI(node) {
     injectStylesOnce();
@@ -1320,6 +1353,10 @@ function createH3EditUI(node) {
                 slotsCollapsed: state.slotsCollapsed,
                 volume: state.volume,
                 muted: state.muted,
+                paintMode: state.paintMode,
+                paintTool: state.paintTool,
+                brushSize: state.brushSize,
+                manualMaskPng: state.manualMaskPng,
             });
         }
         if (ctrlAfterGen) {
@@ -1420,10 +1457,136 @@ function createH3EditUI(node) {
     dropHint.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:11.5px;pointer-events:none;";
     dropHint.textContent = "Drop MP4 / MOV / WEBM video here";
 
-    previewStage.append(videoEl, overlayCanvas, dropHint);
+    const cursorRing = document.createElement("div");
+    cursorRing.style.cssText = "position:absolute;left:0;top:0;border-radius:50%;pointer-events:none;box-sizing:border-box;display:none;z-index:6;will-change:transform;border:1.5px solid rgba(251,113,133,0.95);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.65);";
+
+    previewStage.append(videoEl, overlayCanvas, cursorRing, dropHint);
 
     const maskWorkCanvas = document.createElement("canvas");
+    const maskBlurCanvas = document.createElement("canvas");
     const maskTintCanvas = document.createElement("canvas");
+    const paintCanvas = document.createElement("canvas");
+    paintCanvas.width = 512;
+    paintCanvas.height = 288;
+    let hasManualPaintPixels = false;
+    const paintUndoStack = [];
+    const MAX_PAINT_UNDO = 20;
+    let hoverStagePos = null;
+    let maskCacheValid = false;
+    let overlayRafId = null;
+    let overlayPendingRebuild = false;
+
+    function scheduleOverlayRender(rebuildMask = false) {
+        if (rebuildMask) {
+            maskCacheValid = false;
+            overlayPendingRebuild = true;
+        }
+        if (overlayRafId !== null) return;
+        overlayRafId = requestAnimationFrame(() => {
+            overlayRafId = null;
+            const doRebuild = overlayPendingRebuild;
+            overlayPendingRebuild = false;
+            renderMaskOverlay(doRebuild, isPaintingStroke);
+        });
+    }
+
+    function getVideoDrawRect() {
+        const stageW = previewStage.clientWidth || 1;
+        const stageH = previewStage.clientHeight || 1;
+        const vw = videoEl.videoWidth || state.videoWidth || 0;
+        const vh = videoEl.videoHeight || state.videoHeight || 0;
+        if (!vw || !vh) return null;
+        const scale = Math.min(stageW / vw, stageH / vh);
+        const drawW = Math.max(1, Math.round(vw * scale));
+        const drawH = Math.max(1, Math.round(vh * scale));
+        const offX = Math.round((stageW - drawW) * 0.5);
+        const offY = Math.round((stageH - drawH) * 0.5);
+        return { stageW, stageH, vw, vh, drawW, drawH, offX, offY };
+    }
+
+    function ensurePaintCanvasAspect() {
+        const vw = videoEl.videoWidth || state.videoWidth || 0;
+        const vh = videoEl.videoHeight || state.videoHeight || 0;
+        if (!vw || !vh) return;
+        const maxSide = 512;
+        const sc = Math.min(1.0, maxSide / Math.max(vw, vh));
+        const tw = Math.max(32, Math.round(vw * sc));
+        const th = Math.max(32, Math.round(vh * sc));
+        if (paintCanvas.width === tw && paintCanvas.height === th) return;
+
+        let backup = null;
+        if (hasManualPaintPixels) {
+            backup = document.createElement("canvas");
+            backup.width = paintCanvas.width;
+            backup.height = paintCanvas.height;
+            backup.getContext("2d").drawImage(paintCanvas, 0, 0);
+        }
+        paintCanvas.width = tw;
+        paintCanvas.height = th;
+        const pctx = paintCanvas.getContext("2d");
+        pctx.clearRect(0, 0, tw, th);
+        if (backup) {
+            pctx.drawImage(backup, 0, 0, tw, th);
+        }
+    }
+
+    function checkPaintCanvasHasPixels() {
+        const pctx = paintCanvas.getContext("2d", { willReadFrequently: true });
+        const data = pctx.getImageData(0, 0, paintCanvas.width, paintCanvas.height).data;
+        for (let i = 3; i < data.length; i += 4) {
+            if (data[i] > 0) return true;
+        }
+        return false;
+    }
+
+    function pushPaintUndo() {
+        try {
+            const pctx = paintCanvas.getContext("2d", { willReadFrequently: true });
+            const snap = pctx.getImageData(0, 0, paintCanvas.width, paintCanvas.height);
+            paintUndoStack.push(snap);
+            if (paintUndoStack.length > MAX_PAINT_UNDO) paintUndoStack.shift();
+        } catch {}
+    }
+
+    function commitManualPaintState() {
+        hasManualPaintPixels = checkPaintCanvasHasPixels();
+        state.manualMaskPng = hasManualPaintPixels ? paintCanvas.toDataURL("image/png") : "";
+        syncStateToWidget();
+        renderMaskOverlay();
+    }
+
+    function clearManualPaint(silent = false) {
+        const pctx = paintCanvas.getContext("2d");
+        pctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+        paintUndoStack.length = 0;
+        hasManualPaintPixels = false;
+        state.manualMaskPng = "";
+        if (!silent) {
+            syncStateToWidget();
+            renderMaskOverlay();
+        }
+    }
+
+    function loadManualMaskFromDataUrl(dataUrl) {
+        paintUndoStack.length = 0;
+        const pctx = paintCanvas.getContext("2d");
+        pctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+        if (!dataUrl || typeof dataUrl !== "string") {
+            hasManualPaintPixels = false;
+            renderMaskOverlay();
+            return;
+        }
+        const im = new Image();
+        im.onload = () => {
+            ensurePaintCanvasAspect();
+            const ctx2 = paintCanvas.getContext("2d");
+            ctx2.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+            ctx2.drawImage(im, 0, 0, paintCanvas.width, paintCanvas.height);
+            hasManualPaintPixels = checkPaintCanvasHasPixels();
+            renderMaskOverlay();
+        };
+        im.src = dataUrl;
+    }
 
     function getActiveMaskImage() {
         if (!state.overlayVisible) return null;
@@ -1438,66 +1601,229 @@ function createH3EditUI(node) {
         return singleMaskImg;
     }
 
-    function renderMaskOverlay() {
+    function hasSamMaskSource() {
+        if (trackMaskImgs.length > 0 || singleMaskImg) return true;
+        return Boolean(String(getWidget("sam3_prompt")?.value ?? "").trim());
+    }
+
+    function updateCursorRing() {
+        if (!state.paintMode || !hoverStagePos) {
+            if (cursorRing.style.display !== "none") cursorRing.style.display = "none";
+            return;
+        }
+        const rect = getVideoDrawRect();
+        if (!rect) {
+            if (cursorRing.style.display !== "none") cursorRing.style.display = "none";
+            return;
+        }
+        const diam = Math.max(4, Math.round(state.brushSize * (rect.drawW / Math.max(1, paintCanvas.width))));
+        const half = diam * 0.5;
+        const isEraser = state.paintTool === "eraser";
+        cursorRing.style.display = "block";
+        cursorRing.style.width = `${diam}px`;
+        cursorRing.style.height = `${diam}px`;
+        cursorRing.style.borderColor = isEraser ? "rgba(56,189,248,0.95)" : "rgba(251,113,133,0.95)";
+        cursorRing.style.transform = `translate3d(${(hoverStagePos.x - half).toFixed(1)}px, ${(hoverStagePos.y - half).toFixed(1)}px, 0)`;
+    }
+
+    function renderMaskOverlay(rebuildMask = true, fastPreview = false) {
         const stageW = previewStage.clientWidth || 1;
         const stageH = previewStage.clientHeight || 1;
         if (overlayCanvas.width !== stageW || overlayCanvas.height !== stageH) {
             overlayCanvas.width = stageW;
             overlayCanvas.height = stageH;
+            maskCacheValid = false;
         }
         const ctx = overlayCanvas.getContext("2d");
         ctx.clearRect(0, 0, stageW, stageH);
 
-        const mImg = getActiveMaskImage();
-        if (!mImg || !mImg.complete || !mImg.naturalWidth || !videoEl.videoWidth) return;
-
-        const vw = videoEl.videoWidth;
-        const vh = videoEl.videoHeight;
-        const scale = Math.min(stageW / vw, stageH / vh);
-        const drawW = Math.max(1, Math.round(vw * scale));
-        const drawH = Math.max(1, Math.round(vh * scale));
-        const offX = Math.round((stageW - drawW) * 0.5);
-        const offY = Math.round((stageH - drawH) * 0.5);
-
-        const growVal = Number(getWidget("mask_grow")?.value ?? 0) || 0;
-        const blurVal = Number(getWidget("mask_blur")?.value ?? 0) || 0;
-        const invertVal = Boolean(getWidget("mask_invert")?.value);
-        const opacity = clamp(state.overlayOpacity, 0, 1);
-        if (opacity <= 0.001) return;
-
-        const w = Math.min(300, drawW);
-        const h = Math.max(16, Math.round(drawH * (w / drawW)));
-        maskWorkCanvas.width = w;
-        maskWorkCanvas.height = h;
-        const wctx = maskWorkCanvas.getContext("2d", { willReadFrequently: true });
-        wctx.clearRect(0, 0, w, h);
-
-        const scaledBlur = Math.max(0, blurVal * (w / Math.max(1, vw)));
-        wctx.filter = scaledBlur > 0.2 ? `blur(${scaledBlur.toFixed(1)}px)` : "none";
-        wctx.drawImage(mImg, 0, 0, w, h);
-        wctx.filter = "none";
-
-        const imgData = wctx.getImageData(0, 0, w, h);
-        const d = imgData.data;
-        const growBias = clamp(growVal * 3.5, -180, 180);
-        for (let i = 0; i < d.length; i += 4) {
-            let v = clamp(d[i] + growBias, 0, 255);
-            if (invertVal) v = 255 - v;
-            d[i] = 244;
-            d[i + 1] = 63;
-            d[i + 2] = 94;
-            d[i + 3] = Math.round(v * opacity);
+        const rect = getVideoDrawRect();
+        if (!rect) {
+            updateCursorRing();
+            return;
         }
+        const { vw, drawW, drawH, offX, offY } = rect;
 
-        maskTintCanvas.width = w;
-        maskTintCanvas.height = h;
-        maskTintCanvas.getContext("2d").putImageData(imgData, 0, 0);
+        const mImg = getActiveMaskImage();
+        const hasSam = Boolean(mImg && mImg.complete && mImg.naturalWidth);
+        const hasPaint = Boolean(state.overlayVisible && hasManualPaintPixels);
+        const opacity = clamp(state.overlayOpacity, 0, 1);
 
-        ctx.save();
-        ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(maskTintCanvas, offX, offY, drawW, drawH);
-        ctx.restore();
+        if (state.overlayVisible && (hasSam || hasPaint) && opacity > 0.001) {
+            if (rebuildMask || !maskCacheValid || !maskTintCanvas.width || !maskTintCanvas.height) {
+                const growVal = Number(getWidget("mask_grow")?.value ?? 0) || 0;
+                const blurVal = fastPreview ? 0 : (Number(getWidget("mask_blur")?.value ?? 0) || 0);
+                const invertVal = Boolean(getWidget("mask_invert")?.value);
+
+                const maxW = fastPreview ? 180 : 300;
+                const w = Math.min(maxW, drawW);
+                const h = Math.max(16, Math.round(drawH * (w / drawW)));
+                if (maskWorkCanvas.width !== w || maskWorkCanvas.height !== h) {
+                    maskWorkCanvas.width = w;
+                    maskWorkCanvas.height = h;
+                }
+                const wctx = maskWorkCanvas.getContext("2d", { willReadFrequently: true });
+                wctx.fillStyle = "#000000";
+                wctx.fillRect(0, 0, w, h);
+
+                if (hasSam) {
+                    wctx.drawImage(mImg, 0, 0, w, h);
+                }
+                if (hasPaint) {
+                    wctx.drawImage(paintCanvas, 0, 0, w, h);
+                }
+
+                let srcCtx = wctx;
+                const scaledBlur = Math.max(0, blurVal * (w / Math.max(1, vw)));
+                if (scaledBlur > 0.2) {
+                    if (maskBlurCanvas.width !== w || maskBlurCanvas.height !== h) {
+                        maskBlurCanvas.width = w;
+                        maskBlurCanvas.height = h;
+                    }
+                    const bctx = maskBlurCanvas.getContext("2d", { willReadFrequently: true });
+                    bctx.clearRect(0, 0, w, h);
+                    bctx.filter = `blur(${scaledBlur.toFixed(1)}px)`;
+                    bctx.drawImage(maskWorkCanvas, 0, 0, w, h);
+                    bctx.filter = "none";
+                    srcCtx = bctx;
+                }
+
+                const imgData = srcCtx.getImageData(0, 0, w, h);
+                const d = imgData.data;
+                const growBias = clamp(growVal * 3.5, -180, 180);
+                for (let i = 0; i < d.length; i += 4) {
+                    let v = clamp(d[i] + growBias, 0, 255);
+                    if (invertVal) v = 255 - v;
+                    d[i] = 244;
+                    d[i + 1] = 63;
+                    d[i + 2] = 94;
+                    d[i + 3] = Math.round(v * opacity);
+                }
+
+                if (maskTintCanvas.width !== w || maskTintCanvas.height !== h) {
+                    maskTintCanvas.width = w;
+                    maskTintCanvas.height = h;
+                }
+                maskTintCanvas.getContext("2d").putImageData(imgData, 0, 0);
+                maskCacheValid = !fastPreview;
+            }
+
+            ctx.save();
+            ctx.imageSmoothingEnabled = true;
+            ctx.drawImage(maskTintCanvas, offX, offY, drawW, drawH);
+            ctx.restore();
+        } else {
+            maskCacheValid = false;
+        }
+        updateCursorRing();
     }
+
+    // Manual Paint pointer handlers on overlayCanvas
+    let isPaintingStroke = false;
+    let lastPaintPt = null;
+
+    function clientToPaintCoords(ev) {
+        const rect = getVideoDrawRect();
+        if (!rect) return null;
+        const cRect = overlayCanvas.getBoundingClientRect();
+        if (!cRect.width || !cRect.height) return null;
+        // Convert viewport-scaled client coords back to unscaled local canvas coords (fixes ComfyUI canvas zoom drift)
+        const sx = (ev.clientX - cRect.left) * (rect.stageW / cRect.width);
+        const sy = (ev.clientY - cRect.top) * (rect.stageH / cRect.height);
+        hoverStagePos = { x: sx, y: sy };
+        const nx = (sx - rect.offX) / Math.max(1, rect.drawW);
+        const ny = (sy - rect.offY) / Math.max(1, rect.drawH);
+        return {
+            px: nx * paintCanvas.width,
+            py: ny * paintCanvas.height,
+            inside: nx >= -0.05 && nx <= 1.05 && ny >= -0.05 && ny <= 1.05,
+        };
+    }
+
+    function drawPaintSegment(p0, p1) {
+        const pctx = paintCanvas.getContext("2d");
+        const isEraser = state.paintTool === "eraser";
+        const eraseOverSam = isEraser && hasSamMaskSource();
+        pctx.save();
+        pctx.lineCap = "round";
+        pctx.lineJoin = "round";
+        pctx.lineWidth = Math.max(2, state.brushSize);
+        if (isEraser && !eraseOverSam) {
+            pctx.globalCompositeOperation = "destination-out";
+            pctx.strokeStyle = "rgba(0,0,0,1)";
+            pctx.fillStyle = "rgba(0,0,0,1)";
+        } else {
+            pctx.globalCompositeOperation = "source-over";
+            const col = isEraser ? "#000000" : "#ffffff";
+            pctx.strokeStyle = col;
+            pctx.fillStyle = col;
+        }
+        pctx.beginPath();
+        if (!p0 || (Math.abs(p1.px - p0.px) < 0.5 && Math.abs(p1.py - p0.py) < 0.5)) {
+            pctx.arc(p1.px, p1.py, Math.max(1, state.brushSize * 0.5), 0, Math.PI * 2);
+            pctx.fill();
+        } else {
+            pctx.moveTo(p0.px, p0.py);
+            pctx.lineTo(p1.px, p1.py);
+            pctx.stroke();
+        }
+        pctx.restore();
+        hasManualPaintPixels = true;
+    }
+
+    overlayCanvas.addEventListener("mousedown", (e) => {
+        if (state.paintMode) e.stopPropagation();
+    });
+    overlayCanvas.addEventListener("pointerdown", (e) => {
+        if (!state.paintMode || e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        if (!videoEl.videoWidth) return;
+        ensurePaintCanvasAspect();
+        const pt = clientToPaintCoords(e);
+        if (!pt || !pt.inside) return;
+        pushPaintUndo();
+        isPaintingStroke = true;
+        lastPaintPt = pt;
+        try { overlayCanvas.setPointerCapture?.(e.pointerId); } catch {}
+        updateCursorRing();
+        drawPaintSegment(null, pt);
+        scheduleOverlayRender(true);
+    });
+    overlayCanvas.addEventListener("pointermove", (e) => {
+        if (!state.paintMode) return;
+        const pt = clientToPaintCoords(e);
+        updateCursorRing();
+        if (isPaintingStroke && pt) {
+            e.stopPropagation();
+            if ((e.buttons & 1) === 0) {
+                isPaintingStroke = false;
+                lastPaintPt = null;
+                commitManualPaintState();
+                return;
+            }
+            drawPaintSegment(lastPaintPt, pt);
+            lastPaintPt = pt;
+            scheduleOverlayRender(true);
+        }
+    });
+    const endPaintStroke = (e) => {
+        if (!isPaintingStroke) return;
+        isPaintingStroke = false;
+        lastPaintPt = null;
+        try {
+            if (e?.pointerId != null && overlayCanvas.hasPointerCapture?.(e.pointerId)) {
+                overlayCanvas.releasePointerCapture(e.pointerId);
+            }
+        } catch {}
+        commitManualPaintState();
+    };
+    overlayCanvas.addEventListener("pointerup", endPaintStroke);
+    overlayCanvas.addEventListener("pointercancel", endPaintStroke);
+    overlayCanvas.addEventListener("pointerleave", () => {
+        hoverStagePos = null;
+        updateCursorRing();
+    });
 
     // Filmstrip Trim Bar
     const trimSection = document.createElement("div");
@@ -1726,30 +2052,140 @@ function createH3EditUI(node) {
     samRow1.append(samPromptInput, previewMaskBtn, trackMaskBtn, clearMaskBtn);
 
     const samRow2 = document.createElement("div");
-    samRow2.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10px;color:#94a3b8;";
+    samRow2.style.cssText = "display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10px;color:#94a3b8;";
 
     const overlayToggleBtn = document.createElement("button");
     overlayToggleBtn.className = "h3ed-btn";
     overlayToggleBtn.title = "Toggle mask overlay visibility on the video preview";
 
     const opWrap = document.createElement("label");
-    opWrap.style.cssText = "display:flex;align-items:center;gap:4px;";
+    opWrap.style.cssText = "display:flex;align-items:center;gap:3px;flex-shrink:0;";
     opWrap.title = "Mask overlay opacity in the preview (does not affect generation output)";
-    opWrap.textContent = "Opacity";
+    opWrap.textContent = "Op";
     const opSlider = document.createElement("input");
     opSlider.type = "range";
     opSlider.min = "0";
     opSlider.max = "1";
     opSlider.step = "0.05";
     opSlider.value = String(state.overlayOpacity);
-    opSlider.style.cssText = "width:64px;cursor:pointer;accent-color:#f43f5e;";
+    opSlider.style.cssText = "width:48px;cursor:pointer;accent-color:#f43f5e;";
     opWrap.appendChild(opSlider);
 
+    const paintSep = document.createElement("span");
+    paintSep.style.cssText = "width:1px;height:14px;background:#2b364a;margin:0 1px;flex-shrink:0;";
+
+    // Manual Paint Controls (inline on Mask: ON row; works standalone or as refinement over SAM 3.1)
+    const paintModeBtn = document.createElement("button");
+    paintModeBtn.type = "button";
+    paintModeBtn.className = "h3ed-btn h3ed-btn-ico";
+    paintModeBtn.textContent = "Edit Mask";
+    paintModeBtn.title = "Toggle Manual Mask Edit mode on the preview (standalone or refine over SAM 3.1)";
+
+    const brushToolBtn = document.createElement("button");
+    brushToolBtn.type = "button";
+    brushToolBtn.className = "h3ed-btn h3ed-btn-ico";
+    brushToolBtn.innerHTML = `${BRUSH_SVG}<span>Brush</span>`;
+    brushToolBtn.title = "Paint mask area (add)";
+
+    const eraserToolBtn = document.createElement("button");
+    eraserToolBtn.type = "button";
+    eraserToolBtn.className = "h3ed-btn h3ed-btn-ico";
+    eraserToolBtn.innerHTML = `${ERASER_SVG}<span>Eraser</span>`;
+    eraserToolBtn.title = "Erase mask area (also erases SAM 3.1 mask regions)";
+
+    const sizeWrap = document.createElement("label");
+    sizeWrap.style.cssText = "display:flex;align-items:center;gap:3px;font-size:10px;color:#94a3b8;flex-shrink:0;";
+    sizeWrap.title = "Brush / Eraser diameter";
+    sizeWrap.textContent = "Size";
+    const brushSizeSlider = document.createElement("input");
+    brushSizeSlider.type = "range";
+    brushSizeSlider.min = "4";
+    brushSizeSlider.max = "140";
+    brushSizeSlider.step = "2";
+    brushSizeSlider.value = String(state.brushSize);
+    brushSizeSlider.style.cssText = "width:52px;cursor:pointer;accent-color:#fb7185;";
+    const brushSizeVal = document.createElement("span");
+    brushSizeVal.style.cssText = "min-width:20px;text-align:right;font-variant-numeric:tabular-nums;color:#cbd5e1;";
+    brushSizeVal.textContent = String(state.brushSize);
+    sizeWrap.append(brushSizeSlider, brushSizeVal);
+
+    const undoPaintBtn = document.createElement("button");
+    undoPaintBtn.type = "button";
+    undoPaintBtn.className = "h3ed-btn h3ed-btn-ico";
+    undoPaintBtn.innerHTML = UNDO_SVG;
+    undoPaintBtn.title = "Undo last paint stroke";
+
+    const clearPaintBtn = document.createElement("button");
+    clearPaintBtn.type = "button";
+    clearPaintBtn.className = "h3ed-btn h3ed-btn-ico";
+    clearPaintBtn.innerHTML = TRASH_SVG;
+    clearPaintBtn.title = "Clear manual mask paint (keeps SAM 3.1 mask intact)";
+
     const samStatus = document.createElement("span");
-    samStatus.style.cssText = "color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:right;";
+    samStatus.style.cssText = "color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 56px;min-width:0;text-align:right;";
     samStatus.textContent = "SAM 3.1 ready";
 
-    samRow2.append(overlayToggleBtn, opWrap, samStatus);
+    for (const el of [overlayToggleBtn, opSlider, paintModeBtn, brushToolBtn, eraserToolBtn, brushSizeSlider, undoPaintBtn, clearPaintBtn]) {
+        el.addEventListener("pointerdown", (e) => e.stopPropagation());
+        el.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+
+    function syncPaintUI() {
+        const on = Boolean(state.paintMode);
+        paintModeBtn.classList.toggle("active-paint", on);
+        paintModeBtn.textContent = "Edit Mask";
+        brushToolBtn.classList.toggle("active-tool", on && state.paintTool === "brush");
+        eraserToolBtn.classList.toggle("active-tool", on && state.paintTool === "eraser");
+        brushSizeSlider.value = String(state.brushSize);
+        brushSizeVal.textContent = String(state.brushSize);
+        overlayCanvas.style.pointerEvents = on ? "auto" : "none";
+        overlayCanvas.style.cursor = on ? "none" : "default";
+        if (!on) hoverStagePos = null;
+        updateCursorRing();
+    }
+
+    paintModeBtn.onclick = () => {
+        state.paintMode = !state.paintMode;
+        if (state.paintMode && !state.overlayVisible) {
+            state.overlayVisible = true;
+            updateTrimUI();
+        }
+        syncPaintUI();
+        syncStateToWidget();
+    };
+    brushToolBtn.onclick = () => {
+        state.paintTool = "brush";
+        if (!state.paintMode) state.paintMode = true;
+        syncPaintUI();
+        syncStateToWidget();
+    };
+    eraserToolBtn.onclick = () => {
+        state.paintTool = "eraser";
+        if (!state.paintMode) state.paintMode = true;
+        syncPaintUI();
+        syncStateToWidget();
+    };
+    brushSizeSlider.addEventListener("input", () => {
+        state.brushSize = clamp(Math.round(Number(brushSizeSlider.value) || 28), 4, 140);
+        brushSizeVal.textContent = String(state.brushSize);
+        syncStateToWidget();
+        updateCursorRing();
+    });
+    undoPaintBtn.onclick = () => {
+        if (paintUndoStack.length === 0) return;
+        const snap = paintUndoStack.pop();
+        if (snap && snap.width === paintCanvas.width && snap.height === paintCanvas.height) {
+            paintCanvas.getContext("2d").putImageData(snap, 0, 0);
+            commitManualPaintState();
+            samStatus.textContent = "Paint undone";
+        }
+    };
+    clearPaintBtn.onclick = () => {
+        clearManualPaint(false);
+        samStatus.textContent = "Manual paint cleared";
+    };
+
+    samRow2.append(overlayToggleBtn, opWrap, paintSep, paintModeBtn, brushToolBtn, eraserToolBtn, sizeWrap, undoPaintBtn, clearPaintBtn, samStatus);
     samBar.append(samRow1, samRow2);
 
     // Edit Prompt Box
@@ -2128,12 +2564,15 @@ function createH3EditUI(node) {
         renderMaskOverlay();
     }
 
-    function attachVideoByName(name) {
+    function attachVideoByName(name, { preserveManualMask = false } = {}) {
         state.videoName = name || "";
         dropHint.style.display = name ? "none" : "flex";
         singleMaskImg = null;
         trackMaskImgs = [];
         state.trackId = "";
+        if (!preserveManualMask) {
+            clearManualPaint(true);
+        }
         if (name) {
             videoEl.src = buildViewUrl(name);
             videoEl.load();
@@ -2176,6 +2615,7 @@ function createH3EditUI(node) {
         state.videoDuration = videoEl.duration || 0;
         state.videoWidth = videoEl.videoWidth || 0;
         state.videoHeight = videoEl.videoHeight || 0;
+        ensurePaintCanvasAspect();
         updateTrimUI();
         updatePlayhead();
         drawFilmstrip();
@@ -2496,8 +2936,10 @@ function createH3EditUI(node) {
         syncAudioControls();
         setTab(state.activeTab);
         syncSettingsUI();
-        if (state.videoName) attachVideoByName(state.videoName);
+        if (state.videoName) attachVideoByName(state.videoName, { preserveManualMask: true });
         else updateTrimUI();
+        loadManualMaskFromDataUrl(state.manualMaskPng);
+        syncPaintUI();
         ioCtrl.scheduleRestoreCollapse();
         return r;
     };
@@ -2505,6 +2947,10 @@ function createH3EditUI(node) {
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
         stripJobId++;
+        if (overlayRafId !== null) {
+            cancelAnimationFrame(overlayRafId);
+            overlayRafId = null;
+        }
         try {
             videoEl.pause();
             videoEl.removeAttribute("src");
@@ -2564,8 +3010,10 @@ function createH3EditUI(node) {
     setTab(state.activeTab);
     syncAudioControls();
     syncSettingsUI();
-    if (state.videoName) attachVideoByName(state.videoName);
+    if (state.videoName) attachVideoByName(state.videoName, { preserveManualMask: true });
     else updateTrimUI();
+    loadManualMaskFromDataUrl(state.manualMaskPng);
+    syncPaintUI();
     ioCtrl.scheduleRestoreCollapse();
 
     return domWidget;

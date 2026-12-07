@@ -536,6 +536,33 @@ def _mask_to_png_b64(mask_hw_u8: np.ndarray) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _decode_manual_mask_rgba(data_url: str, target_h: int, target_w: int):
+    """Decode manual paint overlay PNG (RGBA data URL) into (val_hw, alpha_hw) float32 tensors in [0, 1].
+    White (R=1, A=1) adds mask, Black (R=0, A=1) erases mask (even over SAM 3.1), Transparent (A=0) leaves base untouched.
+    Returns (None, None) when empty or invalid."""
+    if not data_url or not isinstance(data_url, str):
+        return None, None
+    s = data_url.strip()
+    if not s:
+        return None, None
+    try:
+        if "," in s:
+            s = s.split(",", 1)[1]
+        raw = base64.b64decode(s)
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if img.size != (int(target_w), int(target_h)):
+            img = img.resize((int(target_w), int(target_h)), Image.Resampling.BILINEAR)
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        alpha = np.clip(arr[:, :, 3], 0.0, 1.0)
+        if float(alpha.max()) <= 1e-4:
+            return None, None
+        val = np.clip(arr[:, :, 0], 0.0, 1.0)
+        return torch.from_numpy(val), torch.from_numpy(alpha)
+    except Exception as e:
+        print(f"{LOG_PREFIX} Manual mask decode warning: {e}")
+        return None, None
+
+
 def _apply_native_context_windows(model, enabled: bool, context_length: int, context_overlap: int, fuse_method: str, freenoise: bool):
     """Applies MiniMax-H3 native Context Windows (17k+5 -> 5k+2 latent_t, STATIC_STANDARD) — NOT CCW."""
     if not enabled:
@@ -1171,13 +1198,16 @@ class ComfyUIH3Edit:
         else:
             target_gen_len = seg_len
 
-        # 1. SAM 3.1 Mask
-        _send_progress(unique_id, "Preparing SAM 3.1 mask...", 0.14)
+        # 1. SAM 3.1 & Manual Paint Mask
+        _send_progress(unique_id, "Preparing mask (SAM 3.1 / Manual)...", 0.14)
         has_sam_mask = False
+        has_manual_mask = False
+        has_any_mask = False
         if mask_apply_mode != "off":
             track_id = str(st.get("trackId", "") or "")
             cached = _TRACK_CACHE.get(track_id) if track_id else None
             prompt_clean = (sam3_prompt or "").strip()
+            raw_mask_seg = None
             if (
                 cached is not None
                 and prompt_clean
@@ -1198,7 +1228,21 @@ class ComfyUIH3Edit:
                 )
                 has_sam_mask = True
 
-            if has_sam_mask:
+            manual_val, manual_alpha = _decode_manual_mask_rgba(
+                str(st.get("manualMaskPng", "") or ""),
+                orig_h,
+                orig_w,
+            )
+            if manual_val is not None and manual_alpha is not None:
+                has_manual_mask = True
+                if raw_mask_seg is None:
+                    raw_mask_seg = torch.zeros((seg_len, orig_h, orig_w), dtype=torch.float32)
+                mv = manual_val.unsqueeze(0)
+                ma = manual_alpha.unsqueeze(0)
+                raw_mask_seg = (raw_mask_seg * (1.0 - ma) + mv * ma).clamp(0.0, 1.0)
+
+            has_any_mask = has_sam_mask or has_manual_mask
+            if has_any_mask:
                 proc_mask_seg = _postprocess_mask_tensor(
                     raw_mask_seg,
                     grow=int(mask_grow),
@@ -1206,10 +1250,10 @@ class ComfyUIH3Edit:
                     invert=bool(mask_invert),
                 )
                 if float(proc_mask_seg.max().item()) <= 1e-4:
-                    print(f"{LOG_PREFIX} Warning: SAM 3.1 mask is completely empty (all 0). Output may match the original video.")
+                    print(f"{LOG_PREFIX} Warning: Active mask is completely empty (all 0). Output may match the original video.")
             else:
                 if bool(mask_invert):
-                    print(f"{LOG_PREFIX} Mask Invert ignored because no SAM 3.1 mask target is set.")
+                    print(f"{LOG_PREFIX} Mask Invert ignored because neither SAM 3.1 target nor manual mask is set.")
                 proc_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
         else:
             proc_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
@@ -1264,7 +1308,7 @@ class ComfyUIH3Edit:
             draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
 
             draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
-            draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_sam_mask) else None
+            draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_any_mask) else None
 
             pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
                 edit_mode=edit_mode,
@@ -1372,7 +1416,7 @@ class ComfyUIH3Edit:
         edited_seg = edited_seg.detach().cpu().float().clamp(0.0, 1.0)
 
         # 9. Mask Post Composite
-        if has_sam_mask and mask_apply_mode in ("post_composite", "both"):
+        if has_any_mask and mask_apply_mode in ("post_composite", "both"):
             m4 = proc_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
             seg_ref = seg_orig.to(device=edited_seg.device, dtype=edited_seg.dtype)
             edited_seg = (edited_seg * m4 + seg_ref * (1.0 - m4)).clamp(0.0, 1.0)
