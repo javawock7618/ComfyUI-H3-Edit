@@ -6,6 +6,21 @@ An all-in-one **MiniMax-H3** video editing custom node for ComfyUI featuring an 
 
 ---
 
+## What's New in v0.1.6
+
+### Post-Generation Multi-Target SAM 3.1 Foreground Passthrough (`FG Passthrough`) + Blob-Level Low-Frequency Diff Gate
+- **Keep Japanese Signs & Route Maps 100% Crisp While Crowds / Vehicles Pass In Front**:
+  - When protecting fixed signs, station boards, or route maps with `Mask Apply = post_composite` (e.g., painting signs and enabling `Mask Invert`), entering comma-separated foreground classes in **`FG Targets`** (such as `person` or `person, car, motorcycle, cat`) runs native SAM 3.1 on the generated video right before final compositing.
+  - Each target is tracked independently and unioned so any foreground object crossing in front of a protected sign automatically punches through the protection mask for those frames—**without requiring manual timeline trimming**, even for random crowds or multi-class traffic.
+- **Blob-Level Low-Frequency Diff Gate (`Diff Gate`)**:
+  - Compares heavily low-pass-filtered versions of the original and generated frames and evaluates the **85th-percentile difference per connected silhouette blob**.
+  - **Rejects static printed poster/sign false positives**: Printed people, cars, or animals on protected posters/signs stay stationary and only suffer tiny high-frequency VAE text blur, so their entire blob is rejected and the original crisp pixels stay 100% protected.
+  - **Preserves full silhouettes without holes**: Even if a white-shirt person crosses a white route map, their head, hair, limbs, or shadow belong to the same connected silhouette blob, so the whole body passes through cleanly with zero holes.
+- **Tight Silhouette Feathering (`FG Blur`, default `1.5` px)**: Keeps edges smooth without leaking blurred text around the person's outline. Leave `FG Targets` empty to keep the feature completely OFF (100% backward compatible with existing workflows).
+- **Tip (Motion-Blurred Crowds)**: For dense or fast-moving crowds with strong motion blur (such as time-lapse shots), setting **`FG Targets`** to **`person, crowd`** (with defaults `FG Thresh = 0.50`, `FG Blur = 1.5`, `Diff Gate = 0.08`) helps SAM 3.1 capture both sharp individuals and blurred crowd silhouettes cleanly in front of protected signs.
+
+---
+
 ## What's New in v0.1.5
 
 ### 1. Manual Mask Paint Mode (`Edit Mask`) & SAM 3.1 Hybrid Refinement
@@ -106,6 +121,7 @@ Restart ComfyUI after installation.
 - **SAM 3.1 Ckpt & SAM Threshold**: Native SAM 3.1 checkpoint and detection score threshold (`0.00–1.00`).
 - **Mask Apply**: `post_composite` / `latent_mask` / `both` / `off`
 - **Mask Grow / Mask Blur / Mask Invert**: Live morphological expansion/shrinkage (`-64` to `+64` px), Gaussian edge feathering (`0.0–64.0`), and mask inversion.
+- **FG Targets / FG Thresh / FG Blur / Diff Gate**: Post-generation multi-target SAM 3.1 foreground passthrough (`person, car, motorcycle, cat`, etc.), detection threshold (`0.00–1.00`), tight silhouette blur (`0.0–16.0` px), and blob-level low-frequency diff gate (`0.00–0.50`, `0.00` = OFF).
 
 ### 2. `Sampler / Ctx` Tab
 - **Draft Scale**: `auto_960` / `0.5` / `0.67` / `0.75` / `1.0`
@@ -125,6 +141,8 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.1.6**
+  - Added **Post-Generation Multi-Target SAM 3.1 Foreground Passthrough (`FG Passthrough`)** with comma-separated multi-class tracking (`person, car, motorcycle, cat`, etc.) and **Blob-Level Low-Frequency Diff Gate** (`Diff Gate`) to let random crowds/vehicles pass cleanly in front of protected Japanese signs/maps while suppressing static poster false positives.
 - **v0.1.5**
   - Added **Manual Mask Paint Mode (`Edit Mask`)** with `Brush`, `Eraser`, `Size`, `Undo`, and `Clear` tools, supporting both standalone painting and SAM 3.1 mask refinement.
   - Added **RefVideo Chunk Stitch** for long `refvideo_no_lora` segments to prevent frame-0 repetition across context windows, with dynamic UI labels (`cosine-fade` / `linear-fade` / `flat-avg`).

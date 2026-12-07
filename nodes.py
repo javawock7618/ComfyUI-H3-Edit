@@ -303,6 +303,155 @@ def _postprocess_mask_tensor(masks: torch.Tensor, grow: int = 0, blur: float = 0
     return out.clamp(0.0, 1.0)
 
 
+def _parse_fg_targets(prompt_str: str):
+    """Splits a comma/semicolon-separated target list (ASCII or CJK commas) into unique target prompts."""
+    if not prompt_str or not isinstance(prompt_str, str):
+        return []
+    raw_parts = prompt_str.replace("、", ",").replace("，", ",").replace(";", ",").split(",")
+    seen = set()
+    targets = []
+    for part in raw_parts:
+        t = part.strip()
+        if not t:
+            continue
+        key = t.lower()
+        if key not in seen:
+            seen.add(key)
+            targets.append(t)
+    return targets
+
+
+def _compute_lowfreq_diff_map(seg_orig: torch.Tensor, edited_seg: torch.Tensor) -> torch.Tensor:
+    """Computes a smooth low-frequency RMS color difference map [F, H, W] in [0, 1].
+    Strong spatial downsampling + box filtering cancels out 1-3px VAE Japanese font / high-frequency
+    artifacts on static signs & posters while preserving real foreground object silhouettes."""
+    f, h, w, _ = edited_seg.shape
+    a = seg_orig[:, :, :, :3].detach().cpu().float().permute(0, 3, 1, 2)
+    b = edited_seg[:, :, :, :3].detach().cpu().float().permute(0, 3, 1, 2)
+
+    short_side = max(1, min(h, w))
+    scale = min(1.0, 48.0 / float(short_side))
+    lh = max(8, min(h, int(round(h * scale))))
+    lw = max(8, min(w, int(round(w * scale))))
+
+    a_lo = F.interpolate(a, size=(lh, lw), mode="bilinear", align_corners=False)
+    b_lo = F.interpolate(b, size=(lh, lw), mode="bilinear", align_corners=False)
+
+    # Two 3x3 average-pool passes approximate a smooth Gaussian low-pass filter
+    for _ in range(2):
+        a_lo = F.avg_pool2d(a_lo, kernel_size=3, stride=1, padding=1)
+        b_lo = F.avg_pool2d(b_lo, kernel_size=3, stride=1, padding=1)
+
+    diff_lo = torch.sqrt(((b_lo - a_lo) ** 2).mean(dim=1, keepdim=True) + 1e-8)
+    diff_full = F.interpolate(diff_lo, size=(h, w), mode="bilinear", align_corners=False).squeeze(1)
+    return diff_full.clamp(0.0, 1.0)
+
+
+def _connected_components_u8(bin_u8: np.ndarray):
+    """Returns (num_labels, labels_int32) for a 2D binary uint8 mask using cv2 (or pure NumPy fallback)."""
+    if cv2 is not None:
+        return cv2.connectedComponents(bin_u8, connectivity=8)
+    try:
+        from scipy import ndimage
+        labels, num_feat = ndimage.label(bin_u8 > 0, structure=np.ones((3, 3), dtype=np.int32))
+        return int(num_feat) + 1, labels.astype(np.int32)
+    except Exception:
+        # Pure-Python 8-connected BFS fallback on downsampled grid if neither cv2 nor scipy exists
+        h, w = bin_u8.shape
+        labels = np.zeros((h, w), dtype=np.int32)
+        cur_lbl = 0
+        ys, xs = np.nonzero(bin_u8)
+        for idx in range(len(ys)):
+            sy, sx = int(ys[idx]), int(xs[idx])
+            if labels[sy, sx] != 0:
+                continue
+            cur_lbl += 1
+            stack = [(sy, sx)]
+            labels[sy, sx] = cur_lbl
+            while stack:
+                cy, cx = stack.pop()
+                for dy in (-1, 0, 1):
+                    ny = cy + dy
+                    if ny < 0 or ny >= h:
+                        continue
+                    for dx in (-1, 0, 1):
+                        nx = cx + dx
+                        if nx < 0 or nx >= w:
+                            continue
+                        if bin_u8[ny, nx] and labels[ny, nx] == 0:
+                            labels[ny, nx] = cur_lbl
+                            stack.append((ny, nx))
+        return cur_lbl + 1, labels
+
+
+def _apply_blob_lowfreq_diff_gate(
+    fg_mask_bhw: torch.Tensor,
+    lowfreq_diff_bhw: torch.Tensor,
+    diff_gate: float,
+):
+    """Filters a SAM 3.1 foreground mask [F, H, W] at the connected-component (blob) level using
+    the 85th-percentile low-frequency diff inside each blob.
+    - Static printed objects on posters/signs (entire blob has tiny low-freq diff) -> rejected.
+    - Moving/added objects (even white-shirt-over-white-sign where head/hair/limbs/shadow carry diff) -> full blob kept.
+    Returns (gated_mask_bhw, kept_blobs, total_blobs)."""
+    gate = float(max(0.0, diff_gate))
+    fg_cpu = fg_mask_bhw.detach().cpu().float().clamp(0.0, 1.0)
+    if gate <= 1e-4:
+        return fg_cpu, 0, 0
+
+    diff_np = lowfreq_diff_bhw.detach().cpu().float().numpy()
+    fg_np = fg_cpu.numpy()
+    f_count, h, w = fg_np.shape
+    out_np = np.zeros_like(fg_np, dtype=np.float32)
+
+    kept_blobs = 0
+    total_blobs = 0
+    dil_kernel = np.ones((5, 5), dtype=np.uint8) if cv2 is not None else None
+
+    for fi in range(f_count):
+        m_f = fg_np[fi]
+        if float(m_f.max()) <= 0.10:
+            continue
+        bin_u8 = (m_f >= 0.35).astype(np.uint8)
+        if not bin_u8.any():
+            continue
+
+        num_labels, labels = _connected_components_u8(bin_u8)
+        n_comp = max(0, int(num_labels) - 1)
+        if n_comp == 0:
+            continue
+
+        diff_f = diff_np[fi]
+        frame_keep = np.zeros((h, w), dtype=np.uint8)
+        frame_kept_count = 0
+
+        for lbl in range(1, int(num_labels)):
+            comp = labels == lbl
+            total_blobs += 1
+            vals = diff_f[comp]
+            if vals.size == 0:
+                continue
+            blob_score = float(np.percentile(vals, 85)) if vals.size >= 4 else float(vals.max())
+            if blob_score >= gate:
+                frame_keep[comp] = 1
+                frame_kept_count += 1
+                kept_blobs += 1
+
+        if frame_kept_count == 0:
+            continue
+        if frame_kept_count == n_comp:
+            out_np[fi] = m_f
+        else:
+            if cv2 is not None and dil_kernel is not None:
+                keep_soft = cv2.dilate(frame_keep, dil_kernel, iterations=1).astype(np.float32)
+            else:
+                keep_t = torch.from_numpy(frame_keep.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+                keep_soft = F.max_pool2d(keep_t, kernel_size=5, stride=1, padding=2).squeeze(0).squeeze(0).numpy()
+            out_np[fi] = m_f * keep_soft
+
+    return torch.from_numpy(out_np), kept_blobs, total_blobs
+
+
 def _find_node_class(candidate_names):
     mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) or {}
     for name in candidate_names:
@@ -1440,6 +1589,10 @@ class ComfyUIH3Edit:
                 "snap_17k5": ("BOOLEAN", {"default": True, "tooltip": "Pad trimmed segment to H3's 17k+5 frame grid during generation, then trim back cleanly."}),
                 "prompt": ("STRING", {"default": "", "multiline": False, "tooltip": "Edit instruction prompt (auto-prefixed with 'vfx_edit:' in addguide_edit mode)."}),
                 "edit_state": ("STRING", {"default": "{}", "multiline": False}),
+                "fg_passthrough_prompt": ("STRING", {"default": "", "multiline": False, "tooltip": "Comma-separated foreground targets to pass through protected regions after generation (e.g. person, car, motorcycle, cat). Empty = OFF."}),
+                "fg_passthrough_threshold": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "SAM 3.1 detection score threshold for post-generation foreground passthrough."}),
+                "fg_passthrough_blur": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Tight edge feather radius (px) for foreground passthrough silhouettes."}),
+                "fg_diff_gate": ("FLOAT", {"default": 0.08, "min": 0.0, "max": 0.50, "step": 0.01, "tooltip": "Blob-level low-frequency diff gate vs original video (0.00 = OFF). Rejects static poster/sign false positives while preserving moving foreground silhouettes."}),
             },
             "optional": {
                 "prompt_input": ("STRING", {"forceInput": True, "tooltip": "Optional external prompt override."}),
@@ -1490,6 +1643,10 @@ class ComfyUIH3Edit:
         snap_17k5,
         prompt,
         edit_state="{}",
+        fg_passthrough_prompt="",
+        fg_passthrough_threshold=0.50,
+        fg_passthrough_blur=1.5,
+        fg_diff_gate=0.08,
         prompt_input=None,
         ref_image=None,
         latent_upscale_model=None,
@@ -1803,9 +1960,63 @@ class ComfyUIH3Edit:
             edited_seg = _run_deflicker(edited_seg, optical_flow_model, float(deflicker_strength))
         edited_seg = edited_seg.detach().cpu().float().clamp(0.0, 1.0)
 
+        # 8.5 Post-Generation Multi-Target SAM 3.1 Foreground Passthrough + Blob Low-Freq Diff Gate
+        composite_mask_seg = proc_mask_seg
+        fg_targets = _parse_fg_targets(fg_passthrough_prompt)
+        if fg_targets:
+            if not (has_any_mask and mask_apply_mode in ("post_composite", "both")):
+                print(
+                    f"{LOG_PREFIX} FG Passthrough skipped: requires an active mask with "
+                    f"mask_apply_mode='post_composite' or 'both' (current='{mask_apply_mode}')."
+                )
+            elif float((1.0 - proc_mask_seg).max().item()) <= 1e-4:
+                print(f"{LOG_PREFIX} FG Passthrough skipped: no protected (unmasked) region found in mask.")
+            elif not sam3_checkpoint or sam3_checkpoint == "None":
+                print(f"{LOG_PREFIX} FG Passthrough warning: sam3_checkpoint is 'None'; skipping foreground passthrough.")
+            else:
+                fg_thr = _safe_float(fg_passthrough_threshold, default=0.50, lo=0.0, hi=1.0)
+                fg_blur_val = _safe_float(fg_passthrough_blur, default=1.5, lo=0.0, hi=16.0)
+                fg_gate_val = _safe_float(fg_diff_gate, default=0.08, lo=0.0, hi=0.50)
+
+                lowfreq_diff_seg = _compute_lowfreq_diff_map(seg_orig, edited_seg) if fg_gate_val > 1e-4 else None
+                fg_union = torch.zeros((seg_len, orig_h, orig_w), dtype=torch.float32)
+                total_kept_blobs = 0
+                total_seen_blobs = 0
+
+                for t_idx, target in enumerate(fg_targets):
+                    prog = 0.91 + 0.03 * (float(t_idx) / float(max(1, len(fg_targets))))
+                    _send_progress(unique_id, f"FG Passthrough ({t_idx + 1}/{len(fg_targets)}: {target})...", prog)
+                    try:
+                        t_mask = _run_native_sam3_track(
+                            edited_seg,
+                            sam3_prompt=target,
+                            sam3_checkpoint=sam3_checkpoint,
+                            sam3_threshold=fg_thr,
+                        )
+                        if lowfreq_diff_seg is not None:
+                            t_mask, k_b, s_b = _apply_blob_lowfreq_diff_gate(t_mask, lowfreq_diff_seg, fg_gate_val)
+                            total_kept_blobs += k_b
+                            total_seen_blobs += s_b
+                        fg_union = torch.maximum(fg_union, t_mask)
+                    except Exception as e:
+                        print(f"{LOG_PREFIX} FG Passthrough warning for target '{target}': {e}")
+
+                if float(fg_union.max().item()) > 1e-4:
+                    if fg_blur_val > 0.05:
+                        fg_union = _postprocess_mask_tensor(fg_union, grow=0, blur=fg_blur_val, invert=False)
+                    composite_mask_seg = torch.maximum(proc_mask_seg, fg_union).clamp(0.0, 1.0)
+
+                active_frames = int((fg_union.amax(dim=(1, 2)) > 0.05).sum().item())
+                gate_info = f"kept {total_kept_blobs}/{total_seen_blobs} blobs" if lowfreq_diff_seg is not None else "gate=off"
+                print(
+                    f"{LOG_PREFIX} FG Passthrough: targets={fg_targets}, thr={fg_thr:.2f}, "
+                    f"blur={fg_blur_val:.1f}, diff_gate={fg_gate_val:.2f} -> "
+                    f"active on {active_frames}/{seg_len} frames ({gate_info})"
+                )
+
         # 9. Mask Post Composite
         if has_any_mask and mask_apply_mode in ("post_composite", "both"):
-            m4 = proc_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
+            m4 = composite_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
             seg_ref = seg_orig.to(device=edited_seg.device, dtype=edited_seg.dtype)
             edited_seg = (edited_seg * m4 + seg_ref * (1.0 - m4)).clamp(0.0, 1.0)
 
@@ -1821,11 +2032,11 @@ class ComfyUIH3Edit:
             final_images = torch.cat(parts, dim=0)
 
             full_mask = torch.zeros((total_frames, orig_h, orig_w), dtype=torch.float32)
-            full_mask[start_idx:end_idx] = proc_mask_seg
+            full_mask[start_idx:end_idx] = composite_mask_seg
             final_mask = full_mask
         else:
             final_images = edited_seg
-            final_mask = proc_mask_seg
+            final_mask = composite_mask_seg
 
         # 11. Audio
         final_audio = None

@@ -4,7 +4,7 @@ import { api } from "../../scripts/api.js";
 const EXT_NAME = "ComfyUI.H3Edit";
 const TARGET_NODE = "ComfyUIH3Edit";
 const PROP_KEY = "h3EditState";
-const STYLE_ID = "h3ed-smart-ui-style-v16";
+const STYLE_ID = "h3ed-smart-ui-style-v17";
 
 const HIDDEN_WIDGET_NAMES = [
     "edit_mode",
@@ -40,6 +40,10 @@ const HIDDEN_WIDGET_NAMES = [
     "snap_17k5",
     "prompt",
     "edit_state",
+    "fg_passthrough_prompt",
+    "fg_passthrough_threshold",
+    "fg_passthrough_blur",
+    "fg_diff_gate",
 ];
 
 function isVueNodesMode() {
@@ -290,6 +294,22 @@ function injectStylesOnce() {
             outline: none;
         }
         .h3ed-select:focus { border-color: #38bdf8; }
+        .h3ed-text-inp {
+            width: 140px;
+            max-width: 58%;
+            height: 22px;
+            box-sizing: border-box;
+            background: #0d1118;
+            color: #e2e8f0;
+            border: 1px solid #2c384e;
+            border-radius: 4px;
+            padding: 0 6px;
+            font-size: 10px;
+            outline: none;
+            user-select: text;
+            -webkit-user-select: text;
+        }
+        .h3ed-text-inp:focus { border-color: #38bdf8; }
         .h3ed-num-box {
             display: flex;
             align-items: stretch;
@@ -2274,6 +2294,38 @@ function createH3EditUI(node) {
     const rMaskBlur = makeRow("Mask Blur", numMaskBlur.box, tipMaskBlur);
     const rMaskInv = makeRow("Mask Invert", chkMaskInv, tipMaskInv);
 
+    const tipFgTargets = "Post-generation SAM 3.1 foreground targets that pass through protected areas (comma-separated, e.g. person, car, motorcycle, cat). Leave empty to disable";
+    const tipFgThr = "SAM 3.1 score threshold for post-generation FG Passthrough (0.50 default)";
+    const tipFgBlur = "Tight edge feather radius (px) for FG Passthrough silhouettes (1.0–2.0 recommended to avoid leaking sign text)";
+    const tipFgGate = "Blob-level low-frequency diff gate vs original video (0.08 default, 0.00 = OFF). Rejects static printed objects on posters/signs while preserving moving foreground silhouettes";
+
+    const wFgPrompt = getWidget("fg_passthrough_prompt");
+    const fgTargetsInp = document.createElement("input");
+    fgTargetsInp.type = "text";
+    fgTargetsInp.className = "h3ed-text-inp";
+    fgTargetsInp.placeholder = "person, car, cat...";
+    fgTargetsInp.title = tipFgTargets;
+    fgTargetsInp.value = String(wFgPrompt?.value ?? "");
+    fgTargetsInp.addEventListener("pointerdown", (e) => e.stopPropagation());
+    fgTargetsInp.addEventListener("mousedown", (e) => e.stopPropagation());
+    fgTargetsInp.addEventListener("keydown", (e) => e.stopPropagation());
+    fgTargetsInp.addEventListener("input", () => {
+        if (wFgPrompt) {
+            wFgPrompt.value = fgTargetsInp.value;
+            wFgPrompt.callback?.(fgTargetsInp.value);
+        }
+        syncSettingsUI();
+    });
+
+    const numFgThr = makeNumberBox(getWidget("fg_passthrough_threshold"), { min: 0.0, max: 1.0, step: 0.01, decimals: 2, fallback: 0.50, tip: tipFgThr });
+    const numFgBlur = makeNumberBox(getWidget("fg_passthrough_blur"), { min: 0.0, max: 16.0, step: 0.5, decimals: 1, fallback: 1.5, tip: tipFgBlur });
+    const numFgGate = makeNumberBox(getWidget("fg_diff_gate"), { min: 0.0, max: 0.50, step: 0.01, decimals: 2, fallback: 0.08, tip: tipFgGate });
+
+    const rFgTargets = makeRow("FG Targets", fgTargetsInp, tipFgTargets);
+    const rFgThr = makeRow("FG Thresh", numFgThr.box, tipFgThr);
+    const rFgBlur = makeRow("FG Blur", numFgBlur.box, tipFgBlur);
+    const rFgGate = makeRow("Diff Gate", numFgGate.box, tipFgGate);
+
     paneEdit.append(
         Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Edit Mode & LoRA" }),
         makeRow("Edit Mode", selEditMode, tipEditMode),
@@ -2286,7 +2338,13 @@ function createH3EditUI(node) {
         makeRow("Mask Apply", selMaskMode, tipMaskMode),
         rMaskGrow,
         rMaskBlur,
-        rMaskInv
+        rMaskInv,
+        Object.assign(document.createElement("div"), { className: "h3ed-div" }),
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "FG Passthrough (Post-SAM)" }),
+        rFgTargets,
+        rFgThr,
+        rFgBlur,
+        rFgGate
     );
 
     // -- Tab 2: Sampler / Context Windows --
@@ -2460,8 +2518,14 @@ function createH3EditUI(node) {
         rVfxLora.classList.toggle("dimmed", loraDim);
         rVfxStr.classList.toggle("dimmed", loraDim);
 
-        const maskOff = String(getWidget("mask_apply_mode")?.value ?? "post_composite") === "off";
+        const maskModeVal = String(getWidget("mask_apply_mode")?.value ?? "post_composite");
+        const maskOff = maskModeVal === "off";
         for (const el of [rSamThr, rMaskGrow, rMaskBlur, rMaskInv]) el.classList.toggle("dimmed", maskOff);
+
+        const fgAllowed = maskModeVal === "post_composite" || maskModeVal === "both";
+        const fgActive = fgAllowed && Boolean(String(wFgPrompt?.value ?? "").trim());
+        rFgTargets.classList.toggle("dimmed", !fgAllowed);
+        for (const el of [rFgThr, rFgBlur, rFgGate]) el.classList.toggle("dimmed", !fgActive);
 
         const cwOn = Boolean(getWidget("enable_context_windows")?.value);
         chkCw.checked = cwOn;
@@ -2481,12 +2545,13 @@ function createH3EditUI(node) {
             ? "Auto-randomize ON (click to fix seed, Shift+click to roll now)"
             : "Seed Fixed (click to enable auto-randomize, Shift+click to roll now)";
 
-        for (const nb of [numVfxStr, numSamThr, numMaskGrow, numMaskBlur, numSteps, numCfg, numDenoise, numCwLen, numCwOv, numUpSteps, numUpDen, numDefStr]) {
+        for (const nb of [numVfxStr, numSamThr, numMaskGrow, numMaskBlur, numFgThr, numFgBlur, numFgGate, numSteps, numCfg, numDenoise, numCwLen, numCwOv, numUpSteps, numUpDen, numDefStr]) {
             nb.sync();
         }
         if (document.activeElement !== seedInp) seedInp.value = String(Math.floor(Number(wSeed?.value ?? 0)));
         if (document.activeElement !== promptTa) promptTa.value = String(wPrompt?.value ?? "");
         if (document.activeElement !== samPromptInput) samPromptInput.value = String(wSamPrompt?.value ?? "");
+        if (document.activeElement !== fgTargetsInp) fgTargetsInp.value = String(wFgPrompt?.value ?? "");
 
         selVfxLora.value = String(getWidget("vfx_lora_name")?.value ?? "None");
         selSamCkpt.value = String(getWidget("sam3_checkpoint")?.value ?? "None");
