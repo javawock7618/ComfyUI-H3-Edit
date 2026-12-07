@@ -1161,34 +1161,44 @@ class ComfyUIH3Edit:
 
         # 1. SAM 3.1 Mask
         _send_progress(unique_id, "Preparing SAM 3.1 mask...", 0.14)
+        has_sam_mask = False
         if mask_apply_mode != "off":
             track_id = str(st.get("trackId", "") or "")
             cached = _TRACK_CACHE.get(track_id) if track_id else None
+            prompt_clean = (sam3_prompt or "").strip()
             if (
                 cached is not None
+                and prompt_clean
                 and cached.get("video_path") == video_path
                 and cached.get("start_idx") == start_idx
                 and cached.get("end_idx") == end_idx
-                and cached.get("prompt") == (sam3_prompt or "").strip()
+                and cached.get("prompt") == prompt_clean
                 and abs(float(cached.get("threshold", 0.50)) - float(sam3_threshold)) < 1e-4
             ):
                 raw_mask_seg = torch.from_numpy(np.stack(cached["masks_u8"], axis=0).astype(np.float32) / 255.0)
-            elif (sam3_prompt or "").strip():
+                has_sam_mask = True
+            elif prompt_clean:
                 raw_mask_seg = _run_native_sam3_track(
                     seg_orig,
-                    sam3_prompt=sam3_prompt,
+                    sam3_prompt=prompt_clean,
                     sam3_checkpoint=sam3_checkpoint,
                     sam3_threshold=float(sam3_threshold),
                 )
-            else:
-                raw_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
+                has_sam_mask = True
 
-            proc_mask_seg = _postprocess_mask_tensor(
-                raw_mask_seg,
-                grow=int(mask_grow),
-                blur=float(mask_blur),
-                invert=bool(mask_invert),
-            )
+            if has_sam_mask:
+                proc_mask_seg = _postprocess_mask_tensor(
+                    raw_mask_seg,
+                    grow=int(mask_grow),
+                    blur=float(mask_blur),
+                    invert=bool(mask_invert),
+                )
+                if float(proc_mask_seg.max().item()) <= 1e-4:
+                    print(f"{LOG_PREFIX} Warning: SAM 3.1 mask is completely empty (all 0). Output may match the original video.")
+            else:
+                if bool(mask_invert):
+                    print(f"{LOG_PREFIX} Mask Invert ignored because no SAM 3.1 mask target is set.")
+                proc_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
         else:
             proc_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
 
@@ -1242,7 +1252,7 @@ class ComfyUIH3Edit:
             draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
 
             draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
-            draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if mask_apply_mode != "off" else None
+            draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_sam_mask) else None
 
             pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
                 edit_mode=edit_mode,
@@ -1350,7 +1360,7 @@ class ComfyUIH3Edit:
         edited_seg = edited_seg.detach().cpu().float().clamp(0.0, 1.0)
 
         # 9. Mask Post Composite
-        if mask_apply_mode in ("post_composite", "both"):
+        if has_sam_mask and mask_apply_mode in ("post_composite", "both"):
             m4 = proc_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
             seg_ref = seg_orig.to(device=edited_seg.device, dtype=edited_seg.dtype)
             edited_seg = (edited_seg * m4 + seg_ref * (1.0 - m4)).clamp(0.0, 1.0)
