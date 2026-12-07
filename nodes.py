@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gc
 import io
@@ -97,6 +98,7 @@ def _read_video_frames(video_path: str, max_frames: int = 0):
     fps = 24.0
 
     if av is not None:
+        container = None
         try:
             container = av.open(video_path)
             vstream = container.streams.video[0]
@@ -108,30 +110,37 @@ def _read_video_frames(video_path: str, max_frames: int = 0):
                 if max_frames > 0 and i >= max_frames:
                     break
                 frames.append(frame.to_ndarray(format="rgb24"))
-            container.close()
         except Exception as e:
             print(f"{LOG_PREFIX} PyAV decode fallback to OpenCV: {e}")
             frames = []
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
 
     if not frames:
         if cv2 is None:
             raise RuntimeError("Neither PyAV nor OpenCV is available to read video.")
         cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            raise RuntimeError(f"Failed to open video: {video_path}")
-        cap_fps = cap.get(cv2.CAP_PROP_FPS)
-        if cap_fps and cap_fps > 0.1:
-            fps = float(cap_fps)
-        idx = 0
-        while True:
-            ret, bgr = cap.read()
-            if not ret:
-                break
-            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-            idx += 1
-            if max_frames > 0 and idx >= max_frames:
-                break
-        cap.release()
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video: {video_path}")
+            cap_fps = cap.get(cv2.CAP_PROP_FPS)
+            if cap_fps and cap_fps > 0.1:
+                fps = float(cap_fps)
+            idx = 0
+            while True:
+                ret, bgr = cap.read()
+                if not ret:
+                    break
+                frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                idx += 1
+                if max_frames > 0 and idx >= max_frames:
+                    break
+        finally:
+            cap.release()
 
     if not frames:
         raise RuntimeError(f"Video contains 0 readable frames: {video_path}")
@@ -147,17 +156,19 @@ def _read_single_frame_at_time(video_path: str, time_sec: float):
 
     if cv2 is not None:
         cap = cv2.VideoCapture(video_path)
-        if cap.isOpened():
-            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            target_idx = max(0, int(round(max(0.0, time_sec) * fps)))
-            if total > 0:
-                target_idx = min(target_idx, total - 1)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
-            ret, bgr = cap.read()
+        try:
+            if cap.isOpened():
+                fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                target_idx = max(0, int(round(max(0.0, time_sec) * fps)))
+                if total > 0:
+                    target_idx = min(target_idx, total - 1)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                ret, bgr = cap.read()
+                if ret and bgr is not None:
+                    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), target_idx, float(fps)
+        finally:
             cap.release()
-            if ret and bgr is not None:
-                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), target_idx, float(fps)
 
     frames, fps, _, _ = _read_video_frames(video_path)
     target_idx = max(0, min(frames.shape[0] - 1, int(round(max(0.0, time_sec) * fps))))
@@ -168,10 +179,10 @@ def _read_single_frame_at_time(video_path: str, time_sec: float):
 def _extract_audio(video_path: str):
     if av is None or not video_path or not os.path.isfile(video_path):
         return None
+    container = None
     try:
         container = av.open(video_path)
         if not container.streams.audio:
-            container.close()
             return None
         astream = container.streams.audio[0]
         sr = int(astream.rate or 44100)
@@ -190,7 +201,6 @@ def _extract_audio(video_path: str):
                 elif arr.shape[0] == 1:
                     arr = np.repeat(arr, 2, axis=0)
                 chunks.append(arr.astype(np.float32))
-        container.close()
         if not chunks:
             return None
         wav = np.concatenate(chunks, axis=1)
@@ -198,6 +208,12 @@ def _extract_audio(video_path: str):
     except Exception as e:
         print(f"{LOG_PREFIX} Audio extract skipped: {e}")
         return None
+    finally:
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
 
 
 def _slice_audio(audio_dict, start_sec: float, end_sec: float):
@@ -380,8 +396,34 @@ def _ensure_prompt_server_progress_attrs():
                 pass
 
 
-def _run_native_sam3_track(images_bhwc: torch.Tensor, sam3_prompt: str, sam3_checkpoint: str = "None", sam3_threshold: float = 0.50) -> torch.Tensor:
+def _run_native_sam3_track(images_bhwc: torch.Tensor, sam3_prompt: str, sam3_checkpoint: str = "None", sam3_threshold: float = 0.50, from_http: bool = False) -> torch.Tensor:
     _ensure_prompt_server_progress_attrs()
+    srv = getattr(PromptServer, "instance", None) if PromptServer is not None else None
+    saved_last_node_id = None
+    hid_node_progress = False
+    if from_http and srv is not None and hasattr(srv, "last_node_id"):
+        saved_last_node_id = getattr(srv, "last_node_id", None)
+        try:
+            srv.last_node_id = None
+            hid_node_progress = True
+        except Exception:
+            pass
+    try:
+        return _run_native_sam3_track_impl(
+            images_bhwc,
+            sam3_prompt=sam3_prompt,
+            sam3_checkpoint=sam3_checkpoint,
+            sam3_threshold=sam3_threshold,
+        )
+    finally:
+        if hid_node_progress and srv is not None:
+            try:
+                srv.last_node_id = saved_last_node_id
+            except Exception:
+                pass
+
+
+def _run_native_sam3_track_impl(images_bhwc: torch.Tensor, sam3_prompt: str, sam3_checkpoint: str = "None", sam3_threshold: float = 0.50) -> torch.Tensor:
     b, h, w, _ = images_bhwc.shape
     if not sam3_prompt or not sam3_prompt.strip():
         return torch.ones((b, h, w), dtype=torch.float32)
@@ -499,24 +541,53 @@ def _apply_native_context_windows(model, enabled: bool, context_length: int, con
 
     m = model.clone()
     try:
+        if isinstance(getattr(m, "model_options", None), dict):
+            m.model_options.pop("context_handler", None)
+        wrappers_attr = getattr(m, "wrappers", None)
+        if isinstance(wrappers_attr, dict):
+            for wk in list(wrappers_attr.keys()):
+                if str(wk).lower().endswith("outer_sample") or "outer_sample" in str(wk).lower():
+                    wmap = wrappers_attr.get(wk)
+                    if isinstance(wmap, dict):
+                        wmap.pop("h3_context_chain_ccw", None)
+    except Exception:
+        pass
+    try:
         schedule = cw.get_matching_context_schedule(cw.ContextSchedules.STATIC_STANDARD)
         fuse = cw.get_matching_fuse_method(fuse_method)
-        m.model_options["context_handler"] = cw.IndexListContextHandler(
-            context_schedule=schedule,
-            fuse_method=fuse,
-            context_length=ctx_len_lat,
-            context_overlap=ctx_ov_lat,
-            context_stride=1,
-            closed_loop=False,
-            freenoise=bool(freenoise),
-        )
+        handler_kwargs = {
+            "context_schedule": schedule,
+            "fuse_method": fuse,
+            "context_length": ctx_len_lat,
+            "context_overlap": ctx_ov_lat,
+            "context_stride": 1,
+            "closed_loop": False,
+            "dim": 2,
+            "freenoise": bool(freenoise),
+        }
+        optional_handler_kwargs = {
+            "cond_retain_index_list": [],
+            "split_conds_to_windows": False,
+            "latent_retain_index_list": [],
+            "causal_window_fix": False,
+        }
+        try:
+            sig = inspect.signature(cw.IndexListContextHandler.__init__)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for k, v in optional_handler_kwargs.items():
+                if has_varkw or k in sig.parameters:
+                    handler_kwargs[k] = v
+        except Exception:
+            pass
+
+        m.model_options["context_handler"] = cw.IndexListContextHandler(**handler_kwargs)
         cw.create_prepare_sampling_wrapper(m)
         if bool(freenoise):
             cw.create_sampler_sample_wrapper(m)
         print(
             f"{LOG_PREFIX} Native Context Windows applied: "
             f"len={aligned_len}f ({ctx_len_lat} lat), ov={aligned_ov}f ({ctx_ov_lat} lat), "
-            f"fuse={fuse_method}, freenoise={bool(freenoise)}"
+            f"dim=2, fuse={fuse_method}, freenoise={bool(freenoise)}"
         )
         return m
     except Exception as e:
@@ -525,10 +596,25 @@ def _apply_native_context_windows(model, enabled: bool, context_length: int, con
 
 
 def _release_cloned_patcher(patcher, original_patcher):
-    """Break wrapper/context_handler circular references on temporary cloned ModelPatchers
-    without stripping keys (like 'transformer_options') required by ModelPatcher.__del__."""
+    """Cleanly unload & remove temporary cloned ModelPatchers from ComfyUI's current_loaded_models
+    and break circular references without stripping keys required by ModelPatcher.__del__."""
     if patcher is None or patcher is original_patcher:
         return
+    unloaded = False
+    try:
+        loaded_list = getattr(comfy.model_management, "current_loaded_models", None)
+        if isinstance(loaded_list, list):
+            for i in range(len(loaded_list) - 1, -1, -1):
+                lm = loaded_list[i]
+                if getattr(lm, "model", None) is patcher:
+                    try:
+                        lm.model_unload()
+                    except Exception:
+                        pass
+                    loaded_list.pop(i)
+                    unloaded = True
+    except Exception:
+        pass
     try:
         opts = getattr(patcher, "model_options", None)
         if isinstance(opts, dict):
@@ -548,9 +634,14 @@ def _release_cloned_patcher(patcher, original_patcher):
             callbacks_attr.clear()
     except Exception:
         pass
+    if unloaded:
+        try:
+            comfy.model_management.soft_empty_cache()
+        except Exception:
+            pass
 
 
-def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float) -> torch.Tensor:
+def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float, direction: str = "bidirectional", threshold: float = 0.1) -> torch.Tensor:
     if strength <= 0.001 or images.shape[0] < 3 or optical_flow_model is None:
         return images
     _, df_cls = _find_node_class(["VideoDeflicker", "MiniMaxH3Deflicker", "OpticalFlowDeflicker"])
@@ -560,12 +651,18 @@ def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float) ->
                 df_cls,
                 images=images,
                 image=images,
+                optical_flow=optical_flow_model,
                 optical_flow_model=optical_flow_model,
                 flow_model=optical_flow_model,
                 strength=float(strength),
                 blending_strength=float(strength),
+                direction=str(direction),
+                threshold=float(threshold),
             )
-            return res[0]
+            out_df = res[0]
+            if isinstance(out_df, torch.Tensor):
+                return out_df.detach().cpu().float().clamp(0.0, 1.0)
+            return out_df
         except Exception as e:
             print(f"{LOG_PREFIX} VideoDeflicker skipped: {e}")
     return images
@@ -842,9 +939,12 @@ def _concat_av_latent(video_latent, audio_latent):
     try:
         vs = video_latent["samples"]
         as_ = audio_latent["samples"]
+        if isinstance(vs, torch.Tensor) and isinstance(as_, torch.Tensor):
+            if as_.device != vs.device or as_.dtype != vs.dtype:
+                as_ = as_.to(device=vs.device, dtype=vs.dtype)
         return {"samples": comfy.nested_tensor.NestedTensor((vs, as_))}
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"{LOG_PREFIX} NestedTensor AV concat warning: {e}")
     _, cat_cls = _find_node_class(["LTXVConcatAVLatent", "MiniMaxH3ConcatAVLatent"])
     if cat_cls is not None:
         try:
@@ -1103,7 +1203,12 @@ class ComfyUIH3Edit:
         work_clip = clip
         work_model_cw = None
         try:
-            if vfx_lora_name and vfx_lora_name != "None" and abs(float(vfx_lora_strength)) > 1e-4:
+            if (
+                edit_mode in ("addguide_edit", "addguide_vfx_edit")
+                and vfx_lora_name
+                and vfx_lora_name != "None"
+                and abs(float(vfx_lora_strength)) > 1e-4
+            ):
                 lora_path = folder_paths.get_full_path("loras", vfx_lora_name)
                 if lora_path and os.path.isfile(lora_path):
                     lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
@@ -1232,6 +1337,9 @@ class ComfyUIH3Edit:
         _send_progress(unique_id, "VAE decoding...", 0.82)
         edited_gen = _decode_video_latent(vae_video, video_latent)
         edited_seg = edited_gen[:seg_len]
+        if edited_seg.shape[0] < seg_len and edited_seg.shape[0] > 0:
+            pad_tail = edited_seg[-1:].repeat(seg_len - edited_seg.shape[0], 1, 1, 1)
+            edited_seg = torch.cat([edited_seg, pad_tail], dim=0)
         if edited_seg.shape[1] != orig_h or edited_seg.shape[2] != orig_w:
             edited_seg = _resize_images(edited_seg, orig_w, orig_h)
 
@@ -1239,11 +1347,13 @@ class ComfyUIH3Edit:
         if enable_deflicker and optical_flow_model is not None:
             _send_progress(unique_id, "Deflickering...", 0.90)
             edited_seg = _run_deflicker(edited_seg, optical_flow_model, float(deflicker_strength))
+        edited_seg = edited_seg.detach().cpu().float().clamp(0.0, 1.0)
 
         # 9. Mask Post Composite
         if mask_apply_mode in ("post_composite", "both"):
-            m4 = proc_mask_seg.unsqueeze(-1).to(edited_seg.device, dtype=edited_seg.dtype)
-            edited_seg = (edited_seg * m4 + seg_orig * (1.0 - m4)).clamp(0.0, 1.0)
+            m4 = proc_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
+            seg_ref = seg_orig.to(device=edited_seg.device, dtype=edited_seg.dtype)
+            edited_seg = (edited_seg * m4 + seg_ref * (1.0 - m4)).clamp(0.0, 1.0)
 
         # 10. Splice Back
         _send_progress(unique_id, "Compositing & splicing...", 0.95)
@@ -1295,15 +1405,20 @@ if PromptServer is not None and web is not None:
             if not sam3_prompt:
                 return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
 
-            rgb_u8, frame_idx, fps = _read_single_frame_at_time(video_path, time_sec)
-            frame_t = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).unsqueeze(0)
-            mask_t = _run_native_sam3_track(
-                frame_t,
-                sam3_prompt=sam3_prompt,
-                sam3_checkpoint=sam3_ckpt,
-                sam3_threshold=sam3_threshold,
-            )
-            mask_u8 = (mask_t[0].numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            def _do_preview():
+                rgb_u8, f_idx, v_fps = _read_single_frame_at_time(video_path, time_sec)
+                frame_t = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).unsqueeze(0)
+                mask_t = _run_native_sam3_track(
+                    frame_t,
+                    sam3_prompt=sam3_prompt,
+                    sam3_checkpoint=sam3_ckpt,
+                    sam3_threshold=sam3_threshold,
+                    from_http=True,
+                )
+                m_u8 = (mask_t[0].numpy() * 255.0).clip(0, 255).astype(np.uint8)
+                return m_u8, f_idx, v_fps
+
+            mask_u8, frame_idx, fps = await asyncio.to_thread(_do_preview)
             return web.json_response({
                 "ok": True,
                 "frame_idx": frame_idx,
@@ -1333,19 +1448,23 @@ if PromptServer is not None and web is not None:
             if not sam3_prompt:
                 return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
 
-            full_frames, fps, orig_w, orig_h = _read_video_frames(video_path)
-            total = full_frames.shape[0]
-            start_idx = max(0, min(total - 1, int(round(max(0.0, min(0.99, trim_start)) * (total - 1)))))
-            end_idx = max(start_idx + 1, min(total, int(round(max(trim_start + 0.01, min(1.0, trim_end)) * total))))
-            seg = full_frames[start_idx:end_idx]
+            def _do_track():
+                f_frames, v_fps, o_w, o_h = _read_video_frames(video_path)
+                tot = f_frames.shape[0]
+                s_idx = max(0, min(tot - 1, int(round(max(0.0, min(0.99, trim_start)) * (tot - 1)))))
+                e_idx = max(s_idx + 1, min(tot, int(round(max(trim_start + 0.01, min(1.0, trim_end)) * tot))))
+                seg = f_frames[s_idx:e_idx]
+                m_t = _run_native_sam3_track(
+                    seg,
+                    sam3_prompt=sam3_prompt,
+                    sam3_checkpoint=sam3_ckpt,
+                    sam3_threshold=sam3_threshold,
+                    from_http=True,
+                )
+                m_u8 = [(m_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(m_t.shape[0])]
+                return v_fps, o_w, o_h, tot, s_idx, e_idx, m_u8
 
-            masks_t = _run_native_sam3_track(
-                seg,
-                sam3_prompt=sam3_prompt,
-                sam3_checkpoint=sam3_ckpt,
-                sam3_threshold=sam3_threshold,
-            )
-            masks_u8 = [(masks_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(masks_t.shape[0])]
+            fps, orig_w, orig_h, total, start_idx, end_idx, masks_u8 = await asyncio.to_thread(_do_track)
             track_id = uuid.uuid4().hex[:12]
 
             if len(_TRACK_CACHE) >= 4:

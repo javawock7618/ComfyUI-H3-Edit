@@ -2344,6 +2344,13 @@ function createH3EditUI(node) {
         return r;
     };
 
+    const resetProgressUI = (label = "Idle", color = "#8bbce8") => {
+        statusText.textContent = label;
+        statusText.style.color = color;
+        progFill.style.width = "0%";
+        progPct.textContent = "0%";
+    };
+
     const onProgress = (ev) => {
         const d = ev?.detail || {};
         if (d.node_id !== undefined && String(d.node_id) !== String(node.id)) return;
@@ -2356,7 +2363,15 @@ function createH3EditUI(node) {
             seedInp.value = String(Math.floor(Number(wSeed.value ?? 0)));
         }
     };
+    const onExecInterrupted = () => resetProgressUI("Interrupted", "#fbbf24");
+    const onExecError = (ev) => {
+        const d = ev?.detail || {};
+        if (d.node_id !== undefined && String(d.node_id) !== String(node.id)) return;
+        resetProgressUI("Error", "#f87171");
+    };
     api?.addEventListener?.("h3_edit_progress", onProgress);
+    api?.addEventListener?.("execution_interrupted", onExecInterrupted);
+    api?.addEventListener?.("execution_error", onExecError);
 
     const resizeObs = new ResizeObserver(() => {
         renderMaskOverlay();
@@ -2387,10 +2402,21 @@ function createH3EditUI(node) {
 
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
+        stripJobId++;
+        try {
+            videoEl.pause();
+            videoEl.removeAttribute("src");
+            videoEl.load();
+            stripVideo.pause();
+            stripVideo.removeAttribute("src");
+            stripVideo.load();
+        } catch {}
         onPointerUp();
         ioCtrl.destroy();
         resizeObs.disconnect();
         api?.removeEventListener?.("h3_edit_progress", onProgress);
+        api?.removeEventListener?.("execution_interrupted", onExecInterrupted);
+        api?.removeEventListener?.("execution_error", onExecError);
         return prevOnRemoved?.apply(this, arguments);
     };
 
