@@ -4,7 +4,7 @@ import { api } from "../../scripts/api.js";
 const EXT_NAME = "ComfyUI.H3Edit";
 const TARGET_NODE = "ComfyUIH3Edit";
 const PROP_KEY = "h3EditState";
-const STYLE_ID = "h3ed-smart-ui-style-v13";
+const STYLE_ID = "h3ed-smart-ui-style-v14";
 
 const HIDDEN_WIDGET_NAMES = [
     "edit_mode",
@@ -300,6 +300,7 @@ function injectStylesOnce() {
             border-radius: 4px;
             overflow: hidden;
             flex-shrink: 0;
+            touch-action: none;
         }
         .h3ed-num-box:focus-within { border-color: #38bdf8; }
         .h3ed-num-inp {
@@ -314,6 +315,9 @@ function injectStylesOnce() {
             text-align: right;
             outline: none;
             cursor: ew-resize;
+            touch-action: none;
+            user-select: text;
+            -webkit-user-select: text;
         }
         .h3ed-num-inp:focus { cursor: text; }
         .h3ed-num-arrows {
@@ -1090,19 +1094,46 @@ function makeNumberBox(widget, { min = -Infinity, max = Infinity, step = 1, deci
     const box = document.createElement("div");
     box.className = "h3ed-num-box";
     if (tip) box.title = tip;
+    box.addEventListener("mousedown", (e) => e.stopPropagation());
+    box.addEventListener("pointerdown", (e) => e.stopPropagation());
+
     const inp = document.createElement("input");
     inp.type = "text";
+    inp.inputMode = decimals > 0 ? "decimal" : "numeric";
     inp.className = "h3ed-num-inp";
     if (tip) inp.title = tip;
 
+    const normalizeNumStr = (raw) =>
+        String(raw ?? "")
+            .trim()
+            .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+            .replace(/[．，、]/g, ".")
+            .replace(/[ー−―]/g, "-")
+            .replace(",", ".");
+
+    const readVal = () => {
+        const raw = widget?.value;
+        if (raw === null || raw === undefined || raw === "") return fallback;
+        const n = Number(raw);
+        return Number.isFinite(n) ? clamp(n, min, max) : fallback;
+    };
+
+    const readActiveVal = () => {
+        if (document.activeElement === inp) {
+            const p = parseFloat(normalizeNumStr(inp.value));
+            if (Number.isFinite(p)) return clamp(p, min, max);
+        }
+        return readVal();
+    };
+
     const fmt = (v) => {
-        const n = Number.isFinite(Number(v)) ? Number(v) : fallback;
+        const n = (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : fallback;
         const c = clamp(n, min, max);
         return decimals > 0 ? c.toFixed(decimals) : String(Math.round(c));
     };
 
     const commit = (raw) => {
-        const parsed = parseFloat(String(raw).replace(",", "."));
+        const parsed = parseFloat(normalizeNumStr(raw));
         const val = clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
         const rounded = decimals > 0 ? Number(val.toFixed(decimals)) : Math.round(val);
         inp.value = fmt(rounded);
@@ -1111,21 +1142,74 @@ function makeNumberBox(widget, { min = -Infinity, max = Infinity, step = 1, deci
             widget.callback?.(rounded);
         }
         onChange?.(rounded);
+        return rounded;
     };
 
-    inp.value = fmt(widget?.value ?? fallback);
+    inp.value = fmt(readVal());
     inp.addEventListener("change", () => commit(inp.value));
     inp.addEventListener("blur", () => commit(inp.value));
+    inp.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+            e.preventDefault();
+            commit(inp.value);
+            inp.blur();
+        } else if (e.key === "Escape") {
+            e.preventDefault();
+            inp.value = fmt(readVal());
+            inp.blur();
+        } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            commit(readActiveVal() + step * (e.shiftKey ? 5 : 1));
+        } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            commit(readActiveVal() - step * (e.shiftKey ? 5 : 1));
+        }
+    });
 
-    let dragStartX = 0;
-    let dragStartVal = 0;
-    let dragging = false;
+    // Horizontal scrub when unfocused (preventDefault + setPointerCapture prevents native text-drag & pointercancel);
+    // short click (<4px) focuses and selects all text for instant typing.
+    let activeCleanup = null;
     inp.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        if (e.button !== 0) return;
         if (document.activeElement === inp) return;
-        dragStartX = e.clientX;
-        dragStartVal = Number(widget?.value ?? fallback) || 0;
-        dragging = false;
+
+        e.preventDefault();
+        if (activeCleanup) activeCleanup(true);
+
+        const pointerId = e.pointerId;
+        const dragStartX = e.clientX;
+        const dragStartVal = readVal();
+        let dragging = false;
+
+        try { inp.setPointerCapture?.(pointerId); } catch {}
+
+        const finish = (cancelled) => {
+            if (!activeCleanup) return;
+            activeCleanup = null;
+            inp.removeEventListener("pointermove", onMove);
+            inp.removeEventListener("pointerup", onUp);
+            inp.removeEventListener("pointercancel", onCancel);
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onCancel);
+            try {
+                if (inp.hasPointerCapture?.(pointerId)) inp.releasePointerCapture(pointerId);
+            } catch {}
+            if (!dragging && !cancelled) {
+                inp.focus();
+                try { inp.select(); } catch {}
+            }
+            dragging = false;
+        };
+
         const onMove = (ev) => {
+            if (ev.pointerId !== pointerId) return;
+            if ((ev.buttons & 1) === 0) {
+                finish(true);
+                return;
+            }
             const dx = ev.clientX - dragStartX;
             if (!dragging && Math.abs(dx) < 4) return;
             dragging = true;
@@ -1133,14 +1217,22 @@ function makeNumberBox(widget, { min = -Infinity, max = Infinity, step = 1, deci
             const delta = Math.round(dx / 6) * step * mult;
             commit(dragStartVal + delta);
         };
-        const onUp = () => {
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            if (dragging) inp.blur();
-            dragging = false;
+        const onUp = (ev) => {
+            if (ev.pointerId !== pointerId) return;
+            finish(false);
         };
+        const onCancel = (ev) => {
+            if (ev.pointerId !== pointerId) return;
+            finish(true);
+        };
+
+        activeCleanup = finish;
+        inp.addEventListener("pointermove", onMove);
+        inp.addEventListener("pointerup", onUp);
+        inp.addEventListener("pointercancel", onCancel);
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onCancel);
     });
 
     const arrows = document.createElement("div");
@@ -1148,20 +1240,30 @@ function makeNumberBox(widget, { min = -Infinity, max = Infinity, step = 1, deci
     const up = document.createElement("div");
     up.className = "h3ed-num-arrow";
     up.textContent = "▲";
+    up.addEventListener("pointerdown", (e) => { e.stopPropagation(); e.preventDefault(); });
+    up.addEventListener("mousedown", (e) => { e.stopPropagation(); e.preventDefault(); });
     up.onclick = (e) => {
-        const cur = Number(widget?.value ?? fallback) || 0;
-        commit(cur + step * (e.shiftKey ? 5 : 1));
+        e.stopPropagation();
+        commit(readActiveVal() + step * (e.shiftKey ? 5 : 1));
     };
     const dn = document.createElement("div");
     dn.className = "h3ed-num-arrow";
     dn.textContent = "▼";
+    dn.addEventListener("pointerdown", (e) => { e.stopPropagation(); e.preventDefault(); });
+    dn.addEventListener("mousedown", (e) => { e.stopPropagation(); e.preventDefault(); });
     dn.onclick = (e) => {
-        const cur = Number(widget?.value ?? fallback) || 0;
-        commit(cur - step * (e.shiftKey ? 5 : 1));
+        e.stopPropagation();
+        commit(readActiveVal() - step * (e.shiftKey ? 5 : 1));
     };
     arrows.append(up, dn);
     box.append(inp, arrows);
-    return { box, inp, fmt, sync: () => { if (document.activeElement !== inp) inp.value = fmt(widget?.value ?? fallback); } };
+    return {
+        box,
+        inp,
+        fmt,
+        commit: () => commit(inp.value),
+        sync: () => { if (document.activeElement !== inp) inp.value = fmt(readVal()); },
+    };
 }
 
 function makeRow(label, controlEl, tip = "") {
@@ -1723,7 +1825,7 @@ function createH3EditUI(node) {
     const numVfxStr = makeNumberBox(getWidget("vfx_lora_strength"), { min: 0, max: 2, step: 0.05, decimals: 2, fallback: 1.0, tip: tipVfxStr });
 
     const selSamCkpt = makeSelect(getWidget("sam3_checkpoint"), ["None"], tipSamCkpt);
-    const numSamThr = makeNumberBox(getWidget("sam3_threshold"), { min: 0.05, max: 0.99, step: 0.05, decimals: 2, fallback: 0.50, tip: tipSamThr });
+    const numSamThr = makeNumberBox(getWidget("sam3_threshold"), { min: 0.0, max: 1.0, step: 0.01, decimals: 2, fallback: 0.50, tip: tipSamThr });
     const selMaskMode = makeSelect(getWidget("mask_apply_mode"), ["post_composite", "latent_mask", "both", "off"], tipMaskMode);
     const numMaskGrow = makeNumberBox(getWidget("mask_grow"), { min: -64, max: 64, step: 1, decimals: 0, fallback: 4, tip: tipMaskGrow, onChange: () => renderMaskOverlay() });
     const numMaskBlur = makeNumberBox(getWidget("mask_blur"), { min: 0, max: 64, step: 0.5, decimals: 1, fallback: 6.0, tip: tipMaskBlur, onChange: () => renderMaskOverlay() });
@@ -2213,7 +2315,7 @@ function createH3EditUI(node) {
                     time_sec: videoEl.currentTime || 0,
                     sam3_checkpoint: String(getWidget("sam3_checkpoint")?.value ?? "None"),
                     sam3_prompt: promptStr,
-                    sam3_threshold: Number(getWidget("sam3_threshold")?.value ?? 0.50),
+                    sam3_threshold: numSamThr.commit(),
                 }),
             });
             const data = await resp.json();
@@ -2251,7 +2353,7 @@ function createH3EditUI(node) {
                     trim_end: state.trimEnd,
                     sam3_checkpoint: String(getWidget("sam3_checkpoint")?.value ?? "None"),
                     sam3_prompt: promptStr,
-                    sam3_threshold: Number(getWidget("sam3_threshold")?.value ?? 0.50),
+                    sam3_threshold: numSamThr.commit(),
                 }),
             });
             const data = await resp.json();

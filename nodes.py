@@ -229,6 +229,18 @@ def _slice_audio(audio_dict, start_sec: float, end_sec: float):
     return {"waveform": wav[:, :, s0:s1].clone(), "sample_rate": sr}
 
 
+def _safe_float(val, default: float = 0.50, lo: float = 0.0, hi: float = 1.0) -> float:
+    if val is None or val == "":
+        return float(default)
+    try:
+        v = float(val)
+        if not math.isfinite(v):
+            return float(default)
+        return max(float(lo), min(float(hi), v))
+    except Exception:
+        return float(default)
+
+
 def _snap_dim(val: int, multiple: int = 32, min_val: int = 64) -> int:
     return max(min_val, int(round(val / multiple)) * multiple)
 
@@ -448,7 +460,7 @@ def _run_native_sam3_track_impl(images_bhwc: torch.Tensor, sam3_prompt: str, sam
     if track_cls is None:
         raise RuntimeError("Native SAM 3.1 tracking node (SAM3_VideoTrack) not found in NODE_CLASS_MAPPINGS.")
 
-    thr = max(0.01, min(0.99, float(sam3_threshold)))
+    thr = _safe_float(sam3_threshold, default=0.50, lo=0.0, hi=1.0)
     track_res = _call_comfy_node(
         track_cls,
         model=sam3_model,
@@ -1042,7 +1054,7 @@ class ComfyUIH3Edit:
                 "vfx_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Strength of the built-in Edit LoRA."}),
                 "sam3_checkpoint": (ckpts, {"default": "None", "tooltip": "Native SAM 3.1 checkpoint loaded internally via CheckpointLoaderSimple."}),
                 "sam3_prompt": ("STRING", {"default": "", "multiline": False, "tooltip": "Text target for SAM 3.1 segmentation (e.g. person, car, jacket)."}),
-                "sam3_threshold": ("FLOAT", {"default": 0.50, "min": 0.05, "max": 0.99, "step": 0.05, "tooltip": "Detection score threshold for SAM 3.1 (lower = more sensitive, higher = stricter)."}),
+                "sam3_threshold": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Detection score threshold for SAM 3.1 (0.00–1.00; lower = more sensitive, higher = stricter)."}),
                 "mask_apply_mode": (["post_composite", "latent_mask", "both", "off"], {"default": "post_composite", "tooltip": "How SAM 3.1 mask is applied: Post Composite (natural lighting), Latent Mask, Both, or Off."}),
                 "mask_grow": ("INT", {"default": 4, "min": -64, "max": 64, "step": 1, "tooltip": "Expand (+) or shrink (-) SAM 3.1 mask in pixels."}),
                 "mask_blur": ("FLOAT", {"default": 6.0, "min": 0.0, "max": 64.0, "step": 0.5, "tooltip": "Gaussian feather radius for mask edges."}),
@@ -1173,7 +1185,7 @@ class ComfyUIH3Edit:
                 and cached.get("start_idx") == start_idx
                 and cached.get("end_idx") == end_idx
                 and cached.get("prompt") == prompt_clean
-                and abs(float(cached.get("threshold", 0.50)) - float(sam3_threshold)) < 1e-4
+                and abs(_safe_float(cached.get("threshold", 0.50), 0.50) - _safe_float(sam3_threshold, 0.50)) < 1e-4
             ):
                 raw_mask_seg = torch.from_numpy(np.stack(cached["masks_u8"], axis=0).astype(np.float32) / 255.0)
                 has_sam_mask = True
@@ -1182,7 +1194,7 @@ class ComfyUIH3Edit:
                     seg_orig,
                     sam3_prompt=prompt_clean,
                     sam3_checkpoint=sam3_checkpoint,
-                    sam3_threshold=float(sam3_threshold),
+                    sam3_threshold=_safe_float(sam3_threshold, 0.50),
                 )
                 has_sam_mask = True
 
@@ -1407,7 +1419,7 @@ if PromptServer is not None and web is not None:
             time_sec = float(body.get("time_sec", 0.0) or 0.0)
             sam3_ckpt = str(body.get("sam3_checkpoint", "None") or "None")
             sam3_prompt = str(body.get("sam3_prompt", "") or "").strip()
-            sam3_threshold = float(body.get("sam3_threshold", 0.50) or 0.50)
+            sam3_threshold = _safe_float(body.get("sam3_threshold", 0.50), default=0.50, lo=0.0, hi=1.0)
 
             video_path = _resolve_video_path(video_name)
             if not video_path:
@@ -1450,7 +1462,7 @@ if PromptServer is not None and web is not None:
             trim_end = float(body.get("trim_end", 1.0) or 1.0)
             sam3_ckpt = str(body.get("sam3_checkpoint", "None") or "None")
             sam3_prompt = str(body.get("sam3_prompt", "") or "").strip()
-            sam3_threshold = float(body.get("sam3_threshold", 0.50) or 0.50)
+            sam3_threshold = _safe_float(body.get("sam3_threshold", 0.50), default=0.50, lo=0.0, hi=1.0)
 
             video_path = _resolve_video_path(video_name)
             if not video_path:
