@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3-edit"
 description = "All-in-one MiniMax-H3 video editing custom node for ComfyUI with filmstrip trimming, real-time native SAM 3.1 masking, built-in Edit LoRA, native Context Windows, Pass 2 Latent Upscale, VideoDeflicker, and full-video splice-back."
-version = "0.1.6"
+version = "0.1.7"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
