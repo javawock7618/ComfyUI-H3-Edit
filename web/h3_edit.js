@@ -593,6 +593,9 @@ let _execRecoveryInstalled = false;
 const _execRecovery = {
     pendingFinish: false,
     activePromptId: "",
+    lastProgressStateIncomplete: false,
+    receivedExecutedNodes: new Set(),
+    recoveredPromptIds: new Set(),
     timerId: null,
     checking: false,
     dispatching: false,
@@ -606,6 +609,65 @@ function _cancelExecRecoveryTimer() {
     }
 }
 
+async function _fetchCompletedHistoryEntry(preferredPid) {
+    try {
+        if (preferredPid) {
+            const r = await api.fetchApi(`/history/${encodeURIComponent(preferredPid)}`);
+            if (r.ok) {
+                const h = await r.json();
+                if (h && typeof h === "object" && h[preferredPid]) {
+                    return { pid: String(preferredPid), entry: h[preferredPid] };
+                }
+            }
+        }
+        const r2 = await api.fetchApi("/history?max_items=1");
+        if (r2.ok) {
+            const h2 = await r2.json();
+            if (h2 && typeof h2 === "object") {
+                const keys = Object.keys(h2);
+                if (keys.length > 0) {
+                    const lastKey = keys[keys.length - 1];
+                    return { pid: String(lastKey), entry: h2[lastKey] };
+                }
+            }
+        }
+    } catch {
+        // Ignore transient network errors
+    }
+    return { pid: preferredPid ? String(preferredPid) : "", entry: null };
+}
+
+function _replayMissingExecutedOutputs(pid, historyEntry) {
+    if (!historyEntry || typeof historyEntry !== "object") return 0;
+    const outputs = historyEntry.outputs;
+    if (!outputs || typeof outputs !== "object") return 0;
+
+    let replayed = 0;
+    for (const [nodeId, nodeOutput] of Object.entries(outputs)) {
+        const nid = String(nodeId);
+        if (_execRecovery.receivedExecutedNodes.has(nid)) continue;
+        if (!nodeOutput || typeof nodeOutput !== "object") continue;
+
+        _execRecovery.receivedExecutedNodes.add(nid);
+        replayed++;
+        try {
+            api?.dispatchEvent?.(
+                new CustomEvent("executed", {
+                    detail: {
+                        node: nid,
+                        display_node: nid,
+                        output: nodeOutput,
+                        prompt_id: pid,
+                    },
+                })
+            );
+        } catch {
+            // Ignore handler exceptions on individual nodes
+        }
+    }
+    return replayed;
+}
+
 async function _verifyAndClearGhostExecution() {
     if (!_execRecovery.pendingFinish || _execRecovery.checking || _ioRegistry.size === 0) return;
     _execRecovery.checking = true;
@@ -617,12 +679,38 @@ async function _verifyAndClearGhostExecution() {
         const running = Array.isArray(data?.queue_running) ? data.queue_running : [];
         const pending = Array.isArray(data?.queue_pending) ? data.queue_pending : [];
         if (running.length === 0 && pending.length === 0 && _execRecovery.pendingFinish) {
-            const pid = _execRecovery.activePromptId || "";
+            const prefPid = _execRecovery.activePromptId || "";
+            const { pid: resolvedPid, entry } = await _fetchCompletedHistoryEntry(prefPid);
+            const pid = resolvedPid || prefPid || "";
+
+            // If history entry for the active prompt is not yet flushed, wait briefly and retry a few times
+            if (prefPid && !entry && _execRecovery.retries < 4) {
+                _execRecovery.retries++;
+                shouldRetry = true;
+                return;
+            }
+
             _execRecovery.pendingFinish = false;
+            _execRecovery.lastProgressStateIncomplete = false;
             _execRecovery.activePromptId = "";
             _execRecovery.retries = 0;
+
+            const alreadyRecovered = pid && _execRecovery.recoveredPromptIds.has(pid);
+            if (pid) {
+                _execRecovery.recoveredPromptIds.add(pid);
+                if (_execRecovery.recoveredPromptIds.size > 20) {
+                    const firstKey = _execRecovery.recoveredPromptIds.values().next().value;
+                    if (firstKey !== undefined) _execRecovery.recoveredPromptIds.delete(firstKey);
+                }
+            }
+
             _execRecovery.dispatching = true;
             try {
+                // 1. Replay any dropped downstream `executed` outputs (e.g. jvX-Preview Video / Video Saver / Save Video)
+                if (!alreadyRecovered && entry) {
+                    _replayMissingExecutedOutputs(pid, entry);
+                }
+                // 2. Clear stale progress bar & active node highlight using the resolved prompt_id
                 api?.dispatchEvent?.(new CustomEvent("executing", { detail: null }));
                 api?.dispatchEvent?.(
                     new CustomEvent("progress_state", {
@@ -649,8 +737,8 @@ async function _verifyAndClearGhostExecution() {
             } finally {
                 _execRecovery.dispatching = false;
             }
-        } else if (_execRecovery.pendingFinish && _execRecovery.retries < 20) {
-            // Downstream node (e.g. jvX-Preview Video) is still encoding; re-check shortly
+        } else if (_execRecovery.pendingFinish && _execRecovery.retries < 40) {
+            // Downstream node (e.g. jvX-Preview Video / Video Saver) is still encoding; re-check up to ~60s
             _execRecovery.retries++;
             shouldRetry = true;
         }
@@ -682,41 +770,93 @@ function _ensureExecRecoveryGuard() {
         const pid = ev?.detail?.prompt_id;
         if (pid) _execRecovery.activePromptId = String(pid);
         _execRecovery.pendingFinish = true;
+        _execRecovery.lastProgressStateIncomplete = false;
+        _execRecovery.receivedExecutedNodes.clear();
         _cancelExecRecoveryTimer();
+    });
+
+    api?.addEventListener?.("executed", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const d = ev?.detail || {};
+        const nid = d.node ?? d.display_node;
+        if (nid !== undefined && nid !== null) {
+            _execRecovery.receivedExecutedNodes.add(String(nid));
+        }
+        if (d.prompt_id) _execRecovery.activePromptId = String(d.prompt_id);
+    });
+
+    api?.addEventListener?.("progress_state", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const d = ev?.detail || {};
+        if (d.prompt_id) _execRecovery.activePromptId = String(d.prompt_id);
+        const nodes = d.nodes;
+        if (nodes && typeof nodes === "object") {
+            const vals = Object.values(nodes);
+            _execRecovery.lastProgressStateIncomplete = vals.some(
+                (st) => st && st.state && st.state !== "finished"
+            );
+        }
     });
 
     api?.addEventListener?.("executing", (ev) => {
         if (_execRecovery.dispatching) return;
         const detail = ev?.detail;
         if (detail == null) {
-            _execRecovery.pendingFinish = false;
-            _execRecovery.activePromptId = "";
-            _cancelExecRecoveryTimer();
+            // Do not blindly drop recovery if no `executed` outputs arrived or progress_state is stuck <100%
+            if (
+                _execRecovery.pendingFinish &&
+                (_execRecovery.receivedExecutedNodes.size === 0 || _execRecovery.lastProgressStateIncomplete)
+            ) {
+                _scheduleGhostExecutionCheck(800);
+            } else {
+                _execRecovery.pendingFinish = false;
+                _execRecovery.activePromptId = "";
+                _cancelExecRecoveryTimer();
+            }
         } else {
             _execRecovery.pendingFinish = true;
             _cancelExecRecoveryTimer();
         }
     });
 
-    const markNativeFinished = () => {
+    api?.addEventListener?.("execution_success", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const pid = ev?.detail?.prompt_id;
+        if (pid) _execRecovery.activePromptId = String(pid);
+        if (
+            _execRecovery.pendingFinish &&
+            (_execRecovery.receivedExecutedNodes.size === 0 || _execRecovery.lastProgressStateIncomplete)
+        ) {
+            _scheduleGhostExecutionCheck(600);
+        } else {
+            _execRecovery.pendingFinish = false;
+            _execRecovery.activePromptId = "";
+            _cancelExecRecoveryTimer();
+        }
+    });
+
+    const markNativeAborted = () => {
         if (_execRecovery.dispatching) return;
         _execRecovery.pendingFinish = false;
+        _execRecovery.lastProgressStateIncomplete = false;
         _execRecovery.activePromptId = "";
         _cancelExecRecoveryTimer();
     };
-    api?.addEventListener?.("execution_success", markNativeFinished);
-    api?.addEventListener?.("execution_interrupted", markNativeFinished);
-    api?.addEventListener?.("execution_error", markNativeFinished);
+    api?.addEventListener?.("execution_interrupted", markNativeAborted);
+    api?.addEventListener?.("execution_error", markNativeAborted);
 
     api?.addEventListener?.("h3_edit_progress", (ev) => {
         const d = ev?.detail || {};
         if (d.prompt_id) _execRecovery.activePromptId = String(d.prompt_id);
         const p = Number(d.progress) || 0;
         if (p < 1.0) {
+            if (!_execRecovery.pendingFinish) {
+                _execRecovery.receivedExecutedNodes.clear();
+            }
             _execRecovery.pendingFinish = true;
             _cancelExecRecoveryTimer();
         } else {
-            // Node finished; if native executing(null)/execution_success was dropped, verify via /queue and clear
+            // Node finished; verify via /queue + /history in case downstream `executed` or completion was dropped
             _scheduleGhostExecutionCheck(1200);
         }
     });

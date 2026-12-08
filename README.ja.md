@@ -6,6 +6,17 @@ ComfyUI 向けのオールインワン **MiniMax-H3** 動画編集カスタム�
 
 ---
 
+## v0.1.9 の新機能
+
+### `/history` からの下流ノード `executed` 自動復元 ＆ 進捗バー残留対策の強化
+- **長時間実行後のプレビュー未表示を自動リカバリ**：
+  - 動画ファイルは書き出されているのに WebSocket の最終 `executed` 通知が取りこぼされて「`0 active`・`Total: 95%` のまま下流ノードにビデオが表示されない」状態になった際、`/queue` 完了確認後に `/history/{prompt_id}`（フォールバック：`/history?max_items=1`）を取得します。
+  - 未達だった下流出力ノード（`jvX-Preview Video` / `jvX-Video Saver` / 標準 `Save Video` 等）へ `executed` イベントを自動で補完ディスパッチし、二重表示を防ぎつつビデオプレビューを復元します。
+- **エンコード待ちリトライ延長 ＆ 進捗バー完全クリア**：
+  - 下流ノードの動画エンコード待ちリトライを約 60 秒まで延長し、確定した `prompt_id` で `executing`・`progress_state`・`progress`・`execution_success`・`status` を確実にクリアします。
+
+---
+
 ## v0.1.8 の新機能
 
 ### 低デノイズ時の `shift_video` 自動クランプ（`≤ 5.0`）＋ Pass 2 の Edit LoRA 分離
@@ -156,6 +167,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.1.9**
+  - 長時間実行時の `executed` 通知取りこぼしに対し、`/history` から未達の下流出力ノード（`jvX-Preview Video` / `jvX-Video Saver` / `Save Video` 等）へ自動で出力を補完復元する機能を追加。
+  - `0 active` / `Total: 95%` 張り付き対策として、確定 `prompt_id` での進捗完全クリアおよび下流エンコード待ちリトライ延長（最大約 60 秒）を実装。
 - **v0.1.8**
   - 低デノイズ（`< 0.85`）実行時にクローンモデル側の `shift_video` を `5.0` へ自動クランプする処理を追加（上流モデル非破壊）し、Pass 2 リファイン時の暗部・全体ノイズを低減。
   - Pass 2（Latent Upscale / Refine）を内蔵 Edit LoRA および `vfx_edit:` プレフィックスから分離し、クリーンなベースモデル＋ベース CLIP でリファインするよう改善。

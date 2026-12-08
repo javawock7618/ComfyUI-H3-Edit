@@ -6,6 +6,17 @@ An all-in-one **MiniMax-H3** video editing custom node for ComfyUI featuring an 
 
 ---
 
+## What's New in v0.1.9
+
+### Downstream Output Auto-Recovery (`/history` `executed` Replay) & Progress Bar Hardening
+- **Automatic Recovery of Dropped Downstream Video Previews**:
+  - When a long-running execution drops the final WebSocket `executed` event (resulting in `0 active` with a stuck `Total: 95%` bar and empty downstream preview even though the file was saved), `ComfyUI-H3-Edit` now queries `/history/{prompt_id}` (with `/history?max_items=1` fallback) after confirming `/queue` is empty.
+  - Any downstream output node (`jvX-Preview Video`, `jvX-Video Saver`, native `Save Video`, etc.) that missed its `executed` event is replayed automatically without duplicating already-received outputs.
+- **Extended Encoding Wait & Progress Clear**:
+  - Extended downstream encoding retry window (~60s) and ensures `executing(null)`, `progress_state`, `progress`, `execution_success`, and `status` are cleared cleanly using the resolved `prompt_id`.
+
+---
+
 ## What's New in v0.1.8
 
 ### Auto `shift_video` Clamping (`≤ 5.0`) + Clean Pass 2 Base-Model Refine
@@ -157,6 +168,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.1.9**
+  - Added `/history` `executed` output replay to automatically restore dropped downstream video previews (`jvX-Preview Video`, `jvX-Video Saver`, `Save Video`, etc.) after long-running executions.
+  - Hardened stuck progress bar recovery (`Total: 95%` / `0 active`) with resolved `prompt_id` cleanup and extended downstream encoding wait (~60s).
 - **v0.1.8**
   - Added automatic `shift_video` clamping (`≤ 5.0`) for low-denoise sampling (`< 0.85`) without mutating the upstream workflow model, eliminating grainy dark-scene noise during Pass 2 Latent Upscale / Refine.
   - Detached built-in Edit LoRA and stripped the `vfx_edit:` prompt prefix during Pass 2 refine so refinement runs on the clean base model.
