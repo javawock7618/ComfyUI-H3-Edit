@@ -589,6 +589,160 @@ const _ioRegistry = new Map();
 let _sharedIoObserver = null;
 let _sharedIoTimer = null;
 let _copyGuardInstalled = false;
+let _execRecoveryInstalled = false;
+const _execRecovery = {
+    pendingFinish: false,
+    activePromptId: "",
+    timerId: null,
+    checking: false,
+    dispatching: false,
+    retries: 0,
+};
+
+function _cancelExecRecoveryTimer() {
+    if (_execRecovery.timerId !== null) {
+        clearTimeout(_execRecovery.timerId);
+        _execRecovery.timerId = null;
+    }
+}
+
+async function _verifyAndClearGhostExecution() {
+    if (!_execRecovery.pendingFinish || _execRecovery.checking || _ioRegistry.size === 0) return;
+    _execRecovery.checking = true;
+    let shouldRetry = false;
+    try {
+        const resp = await api.fetchApi("/queue");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const running = Array.isArray(data?.queue_running) ? data.queue_running : [];
+        const pending = Array.isArray(data?.queue_pending) ? data.queue_pending : [];
+        if (running.length === 0 && pending.length === 0 && _execRecovery.pendingFinish) {
+            const pid = _execRecovery.activePromptId || "";
+            _execRecovery.pendingFinish = false;
+            _execRecovery.activePromptId = "";
+            _execRecovery.retries = 0;
+            _execRecovery.dispatching = true;
+            try {
+                api?.dispatchEvent?.(new CustomEvent("executing", { detail: null }));
+                api?.dispatchEvent?.(
+                    new CustomEvent("progress_state", {
+                        detail: { prompt_id: pid, nodes: {} },
+                    })
+                );
+                api?.dispatchEvent?.(
+                    new CustomEvent("progress", {
+                        detail: { value: 0, max: 0, prompt_id: pid, node: null },
+                    })
+                );
+                api?.dispatchEvent?.(
+                    new CustomEvent("execution_success", {
+                        detail: { prompt_id: pid, timestamp: Date.now() },
+                    })
+                );
+                api?.dispatchEvent?.(
+                    new CustomEvent("status", {
+                        detail: { exec_info: { queue_remaining: 0 } },
+                    })
+                );
+                app.canvas?.setDirty?.(true, true);
+                app.graph?.setDirtyCanvas?.(true, true);
+            } finally {
+                _execRecovery.dispatching = false;
+            }
+        } else if (_execRecovery.pendingFinish && _execRecovery.retries < 20) {
+            // Downstream node (e.g. jvX-Preview Video) is still encoding; re-check shortly
+            _execRecovery.retries++;
+            shouldRetry = true;
+        }
+    } catch {
+        // Ignore transient network errors
+    } finally {
+        _execRecovery.checking = false;
+        if (shouldRetry && _execRecovery.pendingFinish) {
+            _scheduleGhostExecutionCheck(1500, false);
+        }
+    }
+}
+
+function _scheduleGhostExecutionCheck(delayMs = 1200, resetRetries = true) {
+    if (!_execRecovery.pendingFinish || _ioRegistry.size === 0) return;
+    if (resetRetries) _execRecovery.retries = 0;
+    _cancelExecRecoveryTimer();
+    _execRecovery.timerId = setTimeout(() => {
+        _execRecovery.timerId = null;
+        _verifyAndClearGhostExecution();
+    }, delayMs);
+}
+
+function _ensureExecRecoveryGuard() {
+    if (_execRecoveryInstalled || typeof api === "undefined") return;
+    _execRecoveryInstalled = true;
+
+    api?.addEventListener?.("execution_start", (ev) => {
+        const pid = ev?.detail?.prompt_id;
+        if (pid) _execRecovery.activePromptId = String(pid);
+        _execRecovery.pendingFinish = true;
+        _cancelExecRecoveryTimer();
+    });
+
+    api?.addEventListener?.("executing", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const detail = ev?.detail;
+        if (detail == null) {
+            _execRecovery.pendingFinish = false;
+            _execRecovery.activePromptId = "";
+            _cancelExecRecoveryTimer();
+        } else {
+            _execRecovery.pendingFinish = true;
+            _cancelExecRecoveryTimer();
+        }
+    });
+
+    const markNativeFinished = () => {
+        if (_execRecovery.dispatching) return;
+        _execRecovery.pendingFinish = false;
+        _execRecovery.activePromptId = "";
+        _cancelExecRecoveryTimer();
+    };
+    api?.addEventListener?.("execution_success", markNativeFinished);
+    api?.addEventListener?.("execution_interrupted", markNativeFinished);
+    api?.addEventListener?.("execution_error", markNativeFinished);
+
+    api?.addEventListener?.("h3_edit_progress", (ev) => {
+        const d = ev?.detail || {};
+        if (d.prompt_id) _execRecovery.activePromptId = String(d.prompt_id);
+        const p = Number(d.progress) || 0;
+        if (p < 1.0) {
+            _execRecovery.pendingFinish = true;
+            _cancelExecRecoveryTimer();
+        } else {
+            // Node finished; if native executing(null)/execution_success was dropped, verify via /queue and clear
+            _scheduleGhostExecutionCheck(1200);
+        }
+    });
+
+    api?.addEventListener?.("status", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const rem = Number(ev?.detail?.exec_info?.queue_remaining ?? -1);
+        if (rem === 0 && _execRecovery.pendingFinish) {
+            _scheduleGhostExecutionCheck(600);
+        }
+    });
+
+    api?.addEventListener?.("reconnected", () => {
+        if (_execRecovery.pendingFinish) {
+            _scheduleGhostExecutionCheck(500);
+        }
+    });
+
+    if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible" && _execRecovery.pendingFinish) {
+                _scheduleGhostExecutionCheck(400);
+            }
+        });
+    }
+}
 
 function _findNodeCard(node, rootEl) {
     if (!isLiveGraphNode(node)) return null;
@@ -1075,6 +1229,7 @@ function installCollapsibleIo(node, rootEl, buttonEl, onStateChanged) {
     registerIfLive();
     _ensureSharedIoObserver();
     _ensureCopyGuard();
+    _ensureExecRecoveryGuard();
 
     const prevGetConnectionPos = node.getConnectionPos;
     node.getConnectionPos = function (isInput, slotNumber, out) {

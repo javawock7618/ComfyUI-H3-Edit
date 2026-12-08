@@ -51,14 +51,18 @@ def _send_progress(node_id, stage, progress):
     if PromptServer is None or node_id is None:
         return
     try:
-        PromptServer.instance.send_sync(
-            "h3_edit_progress",
-            {
-                "node_id": str(node_id),
-                "stage": str(stage),
-                "progress": float(max(0.0, min(1.0, progress))),
-            },
-        )
+        srv = getattr(PromptServer, "instance", None)
+        if srv is None:
+            return
+        prompt_id = getattr(srv, "last_prompt_id", None)
+        payload = {
+            "node_id": str(node_id),
+            "stage": str(stage),
+            "progress": float(max(0.0, min(1.0, progress))),
+        }
+        if prompt_id:
+            payload["prompt_id"] = str(prompt_id)
+        srv.send_sync("h3_edit_progress", payload)
     except Exception:
         pass
 
