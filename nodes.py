@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import copy
 import gc
 import io
 import json
 import math
 import os
+import re
 import traceback
 import uuid
 
@@ -42,6 +44,7 @@ except Exception:
 
 
 LOG_PREFIX = "[ComfyUI-H3-Edit]"
+_REFINE_MAX_SHIFT = 5.0
 
 _SAM3_MODEL_CACHE = {}
 _TRACK_CACHE = {}
@@ -714,6 +717,77 @@ def _decode_manual_mask_rgba(data_url: str, target_h: int, target_w: int):
     except Exception as e:
         print(f"{LOG_PREFIX} Manual mask decode warning: {e}")
         return None, None
+
+
+def _clamp_h3_refine_shift(model, max_shift: float = _REFINE_MAX_SHIFT):
+    """Automatically clamp high video sigma shift (e.g. 12.0 used for full generation)
+    down to a refine-safe value on a cloned model so low-denoise / few-step refinement
+    (such as Pass 2 Latent Upscale or low-denoise Pass 1) does not suffer from excessive
+    initial noise or large final sigma jumps. Does not mutate the upstream workflow model."""
+    ms = None
+    try:
+        if hasattr(model, "get_model_object"):
+            ms = model.get_model_object("model_sampling")
+    except Exception:
+        ms = None
+    if ms is None:
+        ms = getattr(getattr(model, "model", None), "model_sampling", None)
+
+    cur_shift = getattr(ms, "shift", None)
+    if cur_shift is None:
+        return model, None, None
+    try:
+        cur_shift_f = float(cur_shift)
+    except Exception:
+        return model, None, None
+
+    if cur_shift_f <= float(max_shift) + 1e-6:
+        return model, cur_shift_f, cur_shift_f
+
+    cur_audio_shift = getattr(ms, "audio_shift", 3.0)
+    try:
+        cur_audio_shift_f = float(cur_audio_shift) if cur_audio_shift is not None else 3.0
+    except Exception:
+        cur_audio_shift_f = 3.0
+
+    # Prefer ComfyUI's native MiniMaxH3SigmaShift node when available
+    _, shift_cls = _find_node_class(["MiniMaxH3SigmaShift"])
+    if shift_cls is not None:
+        try:
+            shifted = _call_comfy_node(
+                shift_cls,
+                model=model,
+                shift_video=float(max_shift),
+                shift_audio=cur_audio_shift_f,
+            )[0]
+            chk_ms = shifted.get_model_object("model_sampling") if hasattr(shifted, "get_model_object") else None
+            chk_sh = getattr(chk_ms, "shift", None)
+            if chk_sh is not None and float(chk_sh) <= float(max_shift) + 1e-4:
+                return shifted, float(chk_sh), cur_shift_f
+            print(f"{LOG_PREFIX} MiniMaxH3SigmaShift did not lower shift ({chk_sh}); patching model_sampling directly.")
+        except Exception as exc:
+            print(f"{LOG_PREFIX} MiniMaxH3SigmaShift fallback ({exc}); patching model_sampling directly.")
+
+    # Direct safe fallback: clone model and patch a deep-copied model_sampling
+    try:
+        m = model.clone()
+        ms_copy = copy.deepcopy(ms)
+        if hasattr(ms_copy, "set_parameters"):
+            try:
+                sig = inspect.signature(ms_copy.set_parameters)
+                kw = {"shift": float(max_shift)}
+                if "audio_shift" in sig.parameters:
+                    kw["audio_shift"] = cur_audio_shift_f
+                ms_copy.set_parameters(**kw)
+            except Exception:
+                ms_copy.shift = float(max_shift)
+        else:
+            ms_copy.shift = float(max_shift)
+        m.add_object_patch("model_sampling", ms_copy)
+        return m, float(max_shift), cur_shift_f
+    except Exception as exc:
+        print(f"{LOG_PREFIX} Auto shift clamp skipped: {exc}")
+        return model, cur_shift_f, cur_shift_f
 
 
 def _strip_existing_context_wrappers(model):
@@ -1756,11 +1830,14 @@ class ComfyUIH3Edit:
             mpad = proc_mask_seg[-1:].repeat(target_gen_len - seg_len, 1, 1)
             proc_mask_gen = torch.cat([proc_mask_seg, mpad], dim=0)
 
-        # 2. Built-in vfx_edit LoRA
+        # 2. Built-in vfx_edit LoRA (Pass 1 only; Pass 2 refine uses clean base model without Edit LoRA)
         _send_progress(unique_id, "Applying LoRA & conditioning...", 0.22)
         work_model = model
         work_clip = clip
         work_model_cw = None
+        p2_model = None
+        p2_model_shifted = None
+        vfx_lora_applied = False
         try:
             if (
                 edit_mode in ("addguide_edit", "addguide_vfx_edit")
@@ -1774,10 +1851,14 @@ class ComfyUIH3Edit:
                     work_model, work_clip = comfy.sd.load_lora_for_models(
                         work_model, work_clip, lora, float(vfx_lora_strength), float(vfx_lora_strength)
                     )
+                    vfx_lora_applied = True
                     del lora
 
-            final_prompt = (prompt_input if prompt_input is not None and str(prompt_input).strip() else prompt) or ""
-            final_prompt = final_prompt.strip()
+            raw_prompt = (prompt_input if prompt_input is not None and str(prompt_input).strip() else prompt) or ""
+            raw_prompt = raw_prompt.strip()
+            clean_prompt = re.sub(r"^\s*vfx_edit\s*:\s*", "", raw_prompt, flags=re.IGNORECASE).strip()
+
+            final_prompt = raw_prompt
             if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
                 if final_prompt and not final_prompt.lower().startswith("vfx_edit:"):
                     final_prompt = f"vfx_edit: {final_prompt}"
@@ -1802,6 +1883,18 @@ class ComfyUIH3Edit:
 
             draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
             draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_any_mask) else None
+
+            # Auto-clamp high shift_video (e.g. 12.0 -> 5.0) if Pass 1 runs at low denoise (< 0.85)
+            if float(denoise) < 0.85:
+                shifted_p1, applied_sh1, orig_sh1 = _clamp_h3_refine_shift(work_model, _REFINE_MAX_SHIFT)
+                if shifted_p1 is not work_model:
+                    _release_cloned_patcher(work_model, model)
+                    work_model = shifted_p1
+                if orig_sh1 is not None and applied_sh1 is not None and orig_sh1 > applied_sh1 + 1e-3:
+                    print(
+                        f"{LOG_PREFIX} Auto-clamped video shift for Pass 1 "
+                        f"(denoise={float(denoise):.2f}): {orig_sh1:.1f} -> {applied_sh1:.1f}"
+                    )
 
             aligned_ctx_len = _snap_h3_frames(max(22, int(context_length)))
             use_windowed_refvideo = (
@@ -1843,21 +1936,8 @@ class ComfyUIH3Edit:
                     unique_id=unique_id,
                 )
                 work_clip = None
-
-                # Prepare native Context Windows on work_model_cw ONLY if Pass 2 Latent Upscale will run
-                need_upscale_p2 = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h) and (latent_upscale_model is not None)
-                if need_upscale_p2:
-                    work_model_cw = _apply_native_context_windows(
-                        work_model,
-                        enabled=bool(enable_context_windows),
-                        context_length=int(context_length),
-                        context_overlap=int(context_overlap),
-                        fuse_method=context_fuse_method,
-                        freenoise=bool(context_freenoise),
-                    )
-                    if work_model is not work_model_cw:
-                        _release_cloned_patcher(work_model, model)
-                    work_model = None
+                _release_cloned_patcher(work_model, model)
+                work_model = None
             else:
                 pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
                     edit_mode=edit_mode,
@@ -1908,7 +1988,11 @@ class ComfyUIH3Edit:
                 video_latent, audio_latent = _separate_av_latent(sampled_p1)
                 sampled_p1 = None
 
-            # 6. Pass 2 Latent Upscale
+                # Release Pass 1 model (including Edit LoRA) before Pass 2 refine
+                _release_cloned_patcher(work_model_cw, model)
+                work_model_cw = None
+
+            # 6. Pass 2 Latent Upscale (clean base model without Edit LoRA + auto shift_video clamp <= 5.0)
             need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
             if need_upscale and latent_upscale_model is not None:
                 _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
@@ -1919,30 +2003,72 @@ class ComfyUIH3Edit:
                     target_w=target_up_w,
                     target_h=target_up_h,
                 )
-                p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
-                up_video_latent = None
-                sampled_p2 = _sample_latent(
-                    work_model_cw,
-                    seed=int(noise_seed) + 1,
-                    steps=int(upscale_steps),
-                    cfg=float(cfg),
-                    sampler_name=sampler_name,
-                    scheduler=scheduler,
-                    positive=positive_base,
-                    negative=negative_base,
-                    latent=p2_latent_in,
-                    denoise=float(upscale_denoise),
-                )
-                p2_latent_in = None
-                # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
-                video_latent, _ = _separate_av_latent(sampled_p2)
-                sampled_p2 = None
+                if float(upscale_denoise) <= 1e-4:
+                    video_latent = up_video_latent
+                    up_video_latent = None
+                else:
+                    p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
+                    up_video_latent = None
+
+                    # Separate Pass 2 from Edit LoRA & vfx_edit: prefix; clamp shift_video <= 5.0 for low-denoise refine
+                    p2_base = model
+                    if float(upscale_denoise) < 0.85:
+                        p2_model_shifted, applied_sh2, orig_sh2 = _clamp_h3_refine_shift(p2_base, _REFINE_MAX_SHIFT)
+                        p2_base = p2_model_shifted
+                        if orig_sh2 is not None and applied_sh2 is not None and orig_sh2 > applied_sh2 + 1e-3:
+                            print(
+                                f"{LOG_PREFIX} Auto-clamped video shift for Pass 2 refine "
+                                f"(denoise={float(upscale_denoise):.2f}): {orig_sh2:.1f} -> {applied_sh2:.1f}"
+                            )
+
+                    p2_model = _apply_native_context_windows(
+                        p2_base,
+                        enabled=bool(enable_context_windows),
+                        context_length=int(context_length),
+                        context_overlap=int(context_overlap),
+                        fuse_method=context_fuse_method,
+                        freenoise=bool(context_freenoise),
+                    )
+                    if p2_model_shifted is not None:
+                        if p2_model_shifted is not p2_model:
+                            _release_cloned_patcher(p2_model_shifted, model)
+                        p2_model_shifted = None
+
+                    if vfx_lora_applied or clean_prompt != final_prompt:
+                        pos_p2 = _encode_prompt(clip, clean_prompt)
+                        neg_p2 = _encode_prompt(clip, "")
+                        if vfx_lora_applied:
+                            print(f"{LOG_PREFIX} Pass 2 refine running on base model (Edit LoRA detached, clean prompt).")
+                    else:
+                        pos_p2 = positive_base
+                        neg_p2 = negative_base
+
+                    sampled_p2 = _sample_latent(
+                        p2_model,
+                        seed=int(noise_seed) + 1,
+                        steps=int(upscale_steps),
+                        cfg=float(cfg),
+                        sampler_name=sampler_name,
+                        scheduler=scheduler,
+                        positive=pos_p2,
+                        negative=neg_p2,
+                        latent=p2_latent_in,
+                        denoise=float(upscale_denoise),
+                    )
+                    p2_latent_in = pos_p2 = neg_p2 = None
+                    # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
+                    video_latent, _ = _separate_av_latent(sampled_p2)
+                    sampled_p2 = None
 
             positive_base = negative_base = None
         finally:
             # Release cloned ModelPatchers & wrapper circular refs BEFORE VAE decode / Deflicker
+            _release_cloned_patcher(p2_model, model)
+            _release_cloned_patcher(p2_model_shifted, model)
             _release_cloned_patcher(work_model_cw, model)
             _release_cloned_patcher(work_model, model)
+            p2_model = None
+            p2_model_shifted = None
             work_model_cw = None
             work_model = None
             work_clip = None

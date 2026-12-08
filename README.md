@@ -6,6 +6,22 @@ An all-in-one **MiniMax-H3** video editing custom node for ComfyUI featuring an 
 
 ---
 
+## What's New in v0.1.8
+
+### Auto `shift_video` Clamping (`≤ 5.0`) + Clean Pass 2 Base-Model Refine
+- **Eliminates Grainy Noise on Low-Denoise / Dark Scenes (`_clamp_h3_refine_shift`)**:
+  - When the upstream model uses a high video sigma shift (e.g., `shift_video = 12.0` for full-video generation) and a pass runs at low denoise (`< 0.85`, such as Pass 2 Latent Upscale or low-denoise Pass 1), `ComfyUI-H3-Edit` automatically clamps `shift_video` down to **`5.0`** on a cloned model (leaving the upstream workflow model untouched and preserving `audio_shift`).
+  - Uses ComfyUI's native `MiniMaxH3SigmaShift` with read-back verification and falls back cleanly to a deep-copied `model_sampling` patch when needed.
+- **Pass 2 Edit LoRA & `vfx_edit:` Prefix Separation**:
+  - Pass 1 runs with the built-in Edit LoRA and `vfx_edit:` conditioning as before, then releases the Pass 1 patcher before Pass 2.
+  - Pass 2 (Latent Upscale / Refine) now runs on the **clean base model (without Edit LoRA)** and encodes a **clean prompt (with the `vfx_edit:` prefix stripped)** using the base `clip`, eliminating residual Edit LoRA grain in dark areas and keeping colors natural.
+  - Setting `Up Denoise = 0.00` cleanly bypasses Pass 2 KSampler and decodes the upscaled latent directly.
+- **Ghost Execution Auto-Recovery & Subgraph Hardening**:
+  - Automatically verifies `/queue` and clears stale ComfyUI progress bars / active node highlights if a long-running execution drops the final WebSocket completion event.
+  - Hardened progress/error event matching for subgraph `parent:id` node IDs and live-graph node guards.
+
+---
+
 ## What's New in v0.1.6
 
 ### Post-Generation Multi-Target SAM 3.1 Foreground Passthrough (`FG Passthrough`) + Blob-Level Low-Frequency Diff Gate
@@ -141,6 +157,12 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.1.8**
+  - Added automatic `shift_video` clamping (`≤ 5.0`) for low-denoise sampling (`< 0.85`) without mutating the upstream workflow model, eliminating grainy dark-scene noise during Pass 2 Latent Upscale / Refine.
+  - Detached built-in Edit LoRA and stripped the `vfx_edit:` prompt prefix during Pass 2 refine so refinement runs on the clean base model.
+  - Added clean `Up Denoise = 0.00` Pass 2 sampler bypass, subgraph `parent:id` progress matching, and live-graph event guards.
+- **v0.1.7**
+  - Added ghost execution auto-recovery (verifying `/queue` and clearing stale ComfyUI progress bars / node highlight borders if long-run completion events are dropped).
 - **v0.1.6**
   - Added **Post-Generation Multi-Target SAM 3.1 Foreground Passthrough (`FG Passthrough`)** with comma-separated multi-class tracking (`person, car, motorcycle, cat`, etc.) and **Blob-Level Low-Frequency Diff Gate** (`Diff Gate`) to let random crowds/vehicles pass cleanly in front of protected Japanese signs/maps while suppressing static poster false positives.
 - **v0.1.5**

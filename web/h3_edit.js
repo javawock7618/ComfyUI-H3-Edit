@@ -3126,9 +3126,18 @@ function createH3EditUI(node) {
         progPct.textContent = "0%";
     };
 
+    const matchesThisNodeId = (incomingId) => {
+        if (incomingId === undefined || incomingId === null) return true;
+        if (node.id === undefined || node.id === null) return false;
+        const inc = String(incomingId).trim();
+        const cur = String(node.id).trim();
+        return inc === cur || inc.endsWith(`:${cur}`);
+    };
+
     const onProgress = (ev) => {
+        if (!isLiveGraphNode(node)) return;
         const d = ev?.detail || {};
-        if (d.node_id !== undefined && String(d.node_id) !== String(node.id)) return;
+        if (!matchesThisNodeId(d.node_id)) return;
         const pct = Math.round(clamp(Number(d.progress) || 0, 0, 1) * 100);
         statusText.textContent = String(d.stage || "Processing...");
         statusText.style.color = pct >= 100 ? "#6ee7b7" : "#93c5fd";
@@ -3138,10 +3147,14 @@ function createH3EditUI(node) {
             seedInp.value = String(Math.floor(Number(wSeed.value ?? 0)));
         }
     };
-    const onExecInterrupted = () => resetProgressUI("Interrupted", "#fbbf24");
+    const onExecInterrupted = () => {
+        if (!isLiveGraphNode(node)) return;
+        resetProgressUI("Interrupted", "#fbbf24");
+    };
     const onExecError = (ev) => {
+        if (!isLiveGraphNode(node)) return;
         const d = ev?.detail || {};
-        if (d.node_id !== undefined && String(d.node_id) !== String(node.id)) return;
+        if (!matchesThisNodeId(d.node_id)) return;
         resetProgressUI("Error", "#f87171");
     };
     api?.addEventListener?.("h3_edit_progress", onProgress);
