@@ -44,6 +44,7 @@ const HIDDEN_WIDGET_NAMES = [
     "fg_passthrough_threshold",
     "fg_passthrough_blur",
     "fg_diff_gate",
+    "manual_mask_track",
 ];
 
 function isVueNodesMode() {
@@ -519,6 +520,11 @@ function defaultState() {
         paintTool: "brush",
         brushSize: 28,
         manualMaskPng: "",
+        manualMaskRefTime: -1,
+        manualTrackId: "",
+        manualTrackStartIdx: 0,
+        manualTrackEndIdx: 0,
+        manualTrackTotalFrames: 0,
     };
 }
 
@@ -545,6 +551,11 @@ function normalizeState(raw) {
         paintTool: raw.paintTool === "eraser" ? "eraser" : "brush",
         brushSize: clamp(Math.round(Number(raw.brushSize ?? 28) || 28), 4, 140),
         manualMaskPng: typeof raw.manualMaskPng === "string" ? raw.manualMaskPng : "",
+        manualMaskRefTime: Number.isFinite(Number(raw.manualMaskRefTime)) ? Number(raw.manualMaskRefTime) : -1,
+        manualTrackId: typeof raw.manualTrackId === "string" ? raw.manualTrackId : "",
+        manualTrackStartIdx: Math.max(0, Math.round(Number(raw.manualTrackStartIdx ?? 0) || 0)),
+        manualTrackEndIdx: Math.max(0, Math.round(Number(raw.manualTrackEndIdx ?? 0) || 0)),
+        manualTrackTotalFrames: Math.max(0, Math.round(Number(raw.manualTrackTotalFrames ?? 0) || 0)),
     };
 }
 
@@ -710,18 +721,12 @@ async function _verifyAndClearGhostExecution() {
                 if (!alreadyRecovered && entry) {
                     _replayMissingExecutedOutputs(pid, entry);
                 }
-                // 2. Clear stale progress bar & active node highlight using the resolved prompt_id
+                // 2. Clear ComfyUI executionStore in exact native completion order (NO progress_state/progress
+                //    after executing(null), which previously re-opened the top bar at Total: 0%)
+                if (typeof app !== "undefined" && "runningNodeId" in app) {
+                    try { app.runningNodeId = null; } catch {}
+                }
                 api?.dispatchEvent?.(new CustomEvent("executing", { detail: null }));
-                api?.dispatchEvent?.(
-                    new CustomEvent("progress_state", {
-                        detail: { prompt_id: pid, nodes: {} },
-                    })
-                );
-                api?.dispatchEvent?.(
-                    new CustomEvent("progress", {
-                        detail: { value: 0, max: 0, prompt_id: pid, node: null },
-                    })
-                );
                 api?.dispatchEvent?.(
                     new CustomEvent("execution_success", {
                         detail: { prompt_id: pid, timestamp: Date.now() },
@@ -1647,6 +1652,8 @@ function createH3EditUI(node) {
 
     let singleMaskImg = null;
     let trackMaskImgs = [];
+    let manualTrackImgs = [];
+    let lastSamTrackKey = "";
 
     const syncStateToWidget = () => {
         cleanseAuxNullProps(node);
@@ -1672,6 +1679,8 @@ function createH3EditUI(node) {
                 paintTool: state.paintTool,
                 brushSize: state.brushSize,
                 manualMaskPng: state.manualMaskPng,
+                manualMaskRefTime: state.manualMaskRefTime,
+                manualTrackId: state.manualTrackId,
             });
         }
         if (ctrlAfterGen) {
@@ -1718,7 +1727,7 @@ function createH3EditUI(node) {
     statusWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex-shrink:0;";
 
     const statusText = document.createElement("span");
-    statusText.style.cssText = "font-size:10px;color:#8bbce8;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    statusText.style.cssText = "font-size:10px;color:#8bbce8;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
     statusText.textContent = "Idle";
 
     const progTrack = document.createElement("div");
@@ -1866,8 +1875,13 @@ function createH3EditUI(node) {
     function commitManualPaintState() {
         hasManualPaintPixels = checkPaintCanvasHasPixels();
         state.manualMaskPng = hasManualPaintPixels ? paintCanvas.toDataURL("image/png") : "";
+        state.manualMaskRefTime = hasManualPaintPixels ? (Number(videoEl.currentTime) || 0) : -1;
+        manualTrackImgs = [];
+        state.manualTrackId = "";
+        lastMaskRenderSig = "";
+        maskCacheValid = false;
         syncStateToWidget();
-        renderMaskOverlay();
+        renderMaskOverlay(true);
     }
 
     function clearManualPaint(silent = false) {
@@ -1876,9 +1890,14 @@ function createH3EditUI(node) {
         paintUndoStack.length = 0;
         hasManualPaintPixels = false;
         state.manualMaskPng = "";
+        state.manualMaskRefTime = -1;
+        manualTrackImgs = [];
+        state.manualTrackId = "";
+        lastMaskRenderSig = "";
+        maskCacheValid = false;
         if (!silent) {
             syncStateToWidget();
-            renderMaskOverlay();
+            renderMaskOverlay(true);
         }
     }
 
@@ -1903,17 +1922,91 @@ function createH3EditUI(node) {
         im.src = dataUrl;
     }
 
-    function getActiveMaskImage() {
+    function getCurrentRelFrameIdx(startIdx, totalFrames, timeOverride = null) {
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (dur <= 0) return 0;
+        const t = clamp(
+            timeOverride !== null && Number.isFinite(Number(timeOverride)) ? Number(timeOverride) : (videoEl.currentTime || 0),
+            0,
+            dur
+        );
+        const fps = Number(state.trackFps || state.fps || 24) || 24;
+        const totalF = Math.max(1, totalFrames || Math.round(dur * fps));
+        let curF;
+        if (fps > 1 && totalF > 1 && Math.abs(dur - totalF / fps) < 0.6) {
+            curF = clamp(Math.round(t * fps), 0, totalF - 1);
+        } else {
+            curF = clamp(Math.round((t / dur) * (totalF - 1)), 0, totalF - 1);
+        }
+        return curF - (startIdx || 0);
+    }
+
+    function getActiveMaskImage(timeOverride = null) {
         if (!state.overlayVisible) return null;
         const dur = videoEl.duration || state.videoDuration || 0;
         if (trackMaskImgs.length > 0 && dur > 0) {
-            const totalF = Math.max(1, state.trackTotalFrames || Math.round(dur * state.fps));
-            const curF = Math.round((videoEl.currentTime / dur) * (totalF - 1));
-            const rel = curF - state.trackStartIdx;
-            if (rel >= 0 && rel < trackMaskImgs.length) return trackMaskImgs[rel];
+            const rel = getCurrentRelFrameIdx(state.trackStartIdx, state.trackTotalFrames, timeOverride);
+            if (rel >= -1 && rel <= trackMaskImgs.length) {
+                return trackMaskImgs[clamp(rel, 0, trackMaskImgs.length - 1)];
+            }
             return null;
         }
         return singleMaskImg;
+    }
+
+    function createMaskImageList(b64List) {
+        return (b64List || []).map((b64) => {
+            const im = new Image();
+            im.decoding = "async";
+            im.src = b64;
+            return im;
+        });
+    }
+
+    async function waitImageReady(im) {
+        if (!im) return;
+        if (im.complete && im.naturalWidth > 0) return;
+        if (typeof im.decode === "function") {
+            try {
+                await im.decode();
+                return;
+            } catch {}
+        }
+        await new Promise((resolve) => {
+            const done = () => {
+                im.removeEventListener("load", done);
+                im.removeEventListener("error", done);
+                resolve();
+            };
+            im.addEventListener("load", done);
+            im.addEventListener("error", done);
+        });
+    }
+
+    function warmDecodeMaskList(imgs) {
+        if (!Array.isArray(imgs) || imgs.length === 0) return;
+        for (const im of imgs) {
+            if (!im || (im.complete && im.naturalWidth > 0)) continue;
+            if (typeof im.decode === "function") {
+                im.decode().catch(() => {});
+            }
+        }
+    }
+
+    function getActiveManualMaskImage(ignorePaintMode = false, timeOverride = null) {
+        if (!state.overlayVisible) return null;
+        if (!ignorePaintMode && state.paintMode) return null;
+        const trackOn = getWidget("manual_mask_track")?.value !== false;
+        if (!trackOn) return null;
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (manualTrackImgs.length > 0 && dur > 0) {
+            const rel = getCurrentRelFrameIdx(state.manualTrackStartIdx, state.manualTrackTotalFrames, timeOverride);
+            if (rel >= -1 && rel <= manualTrackImgs.length) {
+                return manualTrackImgs[clamp(rel, 0, manualTrackImgs.length - 1)];
+            }
+            return null;
+        }
+        return null;
     }
 
     function hasSamMaskSource() {
@@ -1941,13 +2034,16 @@ function createH3EditUI(node) {
         cursorRing.style.transform = `translate3d(${(hoverStagePos.x - half).toFixed(1)}px, ${(hoverStagePos.y - half).toFixed(1)}px, 0)`;
     }
 
-    function renderMaskOverlay(rebuildMask = true, fastPreview = false) {
+    let lastMaskRenderSig = "";
+
+    function renderMaskOverlay(rebuildMask = true, fastPreview = false, timeOverride = null) {
         const stageW = previewStage.clientWidth || 1;
         const stageH = previewStage.clientHeight || 1;
         if (overlayCanvas.width !== stageW || overlayCanvas.height !== stageH) {
             overlayCanvas.width = stageW;
             overlayCanvas.height = stageH;
             maskCacheValid = false;
+            lastMaskRenderSig = "";
         }
         const ctx = overlayCanvas.getContext("2d");
         ctx.clearRect(0, 0, stageW, stageH);
@@ -1959,18 +2055,42 @@ function createH3EditUI(node) {
         }
         const { vw, drawW, drawH, offX, offY } = rect;
 
-        const mImg = getActiveMaskImage();
+        const mImg = getActiveMaskImage(timeOverride);
+        const mManualImg = getActiveManualMaskImage(false, timeOverride);
+        if (mImg && !mImg.complete && !mImg.__h3edHooked) {
+            mImg.__h3edHooked = true;
+            mImg.addEventListener("load", () => scheduleOverlayRender(true), { once: true });
+        }
+        if (mManualImg && !mManualImg.complete && !mManualImg.__h3edHooked) {
+            mManualImg.__h3edHooked = true;
+            mManualImg.addEventListener("load", () => scheduleOverlayRender(true), { once: true });
+        }
+
         const hasSam = Boolean(mImg && mImg.complete && mImg.naturalWidth);
-        const hasPaint = Boolean(state.overlayVisible && hasManualPaintPixels);
+        const manualTrackOn = getWidget("manual_mask_track")?.value !== false;
+        const manualTrackActive = Boolean(!state.paintMode && manualTrackOn && manualTrackImgs.length > 0);
+        const hasTrackedManual = Boolean(manualTrackActive && mManualImg && mManualImg.complete && mManualImg.naturalWidth);
+        const useStaticPaint = Boolean(hasManualPaintPixels && !manualTrackActive);
+        const hasPaint = Boolean(state.overlayVisible && (hasTrackedManual || useStaticPaint));
         const opacity = clamp(state.overlayOpacity, 0, 1);
 
         if (state.overlayVisible && (hasSam || hasPaint) && opacity > 0.001) {
-            if (rebuildMask || !maskCacheValid || !maskTintCanvas.width || !maskTintCanvas.height) {
-                const growVal = Number(getWidget("mask_grow")?.value ?? 0) || 0;
-                const blurVal = fastPreview ? 0 : (Number(getWidget("mask_blur")?.value ?? 0) || 0);
-                const invertVal = Boolean(getWidget("mask_invert")?.value);
-
-                const maxW = fastPreview ? 180 : 300;
+            const growVal = Number(getWidget("mask_grow")?.value ?? 0) || 0;
+            const blurVal = fastPreview ? 0 : (Number(getWidget("mask_blur")?.value ?? 0) || 0);
+            const invertVal = Boolean(getWidget("mask_invert")?.value);
+            const isPlayingNow = Boolean(!videoEl.paused && !videoEl.ended && !state.paintMode);
+            const maxW = fastPreview ? 180 : (isPlayingNow ? 240 : 300);
+            const samIdxKey = hasSam ? (trackMaskImgs.indexOf(mImg)) : -2;
+            const manIdxKey = hasTrackedManual ? (manualTrackImgs.indexOf(mManualImg)) : -2;
+            const renderSig = `${state.trackId}|${samIdxKey}|${state.manualTrackId}|${manIdxKey}|${useStaticPaint ? 1 : 0}|${growVal}|${blurVal}|${invertVal ? 1 : 0}|${opacity.toFixed(2)}|${maxW}`;
+            const needTintRebuild = Boolean(
+                !maskCacheValid ||
+                !maskTintCanvas.width ||
+                !maskTintCanvas.height ||
+                useStaticPaint ||
+                (rebuildMask && renderSig !== lastMaskRenderSig)
+            );
+            if (needTintRebuild) {
                 const w = Math.min(maxW, drawW);
                 const h = Math.max(16, Math.round(drawH * (w / drawW)));
                 if (maskWorkCanvas.width !== w || maskWorkCanvas.height !== h) {
@@ -1978,13 +2098,17 @@ function createH3EditUI(node) {
                     maskWorkCanvas.height = h;
                 }
                 const wctx = maskWorkCanvas.getContext("2d", { willReadFrequently: true });
+                wctx.globalCompositeOperation = "source-over";
                 wctx.fillStyle = "#000000";
                 wctx.fillRect(0, 0, w, h);
 
                 if (hasSam) {
                     wctx.drawImage(mImg, 0, 0, w, h);
                 }
-                if (hasPaint) {
+                // Manual paint (Brush add / Eraser carve) always overrides SAM 3.1 mask
+                if (hasTrackedManual) {
+                    wctx.drawImage(mManualImg, 0, 0, w, h);
+                } else if (useStaticPaint) {
                     wctx.drawImage(paintCanvas, 0, 0, w, h);
                 }
 
@@ -2021,6 +2145,7 @@ function createH3EditUI(node) {
                 }
                 maskTintCanvas.getContext("2d").putImageData(imgData, 0, 0);
                 maskCacheValid = !fastPreview;
+                lastMaskRenderSig = fastPreview ? "" : renderSig;
             }
 
             ctx.save();
@@ -2084,6 +2209,7 @@ function createH3EditUI(node) {
         }
         pctx.restore();
         hasManualPaintPixels = true;
+        state.manualMaskRefTime = Number(videoEl.currentTime) || 0;
     }
 
     overlayCanvas.addEventListener("mousedown", (e) => {
@@ -2356,7 +2482,7 @@ function createH3EditUI(node) {
     const trackMaskBtn = document.createElement("button");
     trackMaskBtn.className = "h3ed-btn";
     trackMaskBtn.textContent = "🎬 Track";
-    trackMaskBtn.title = "Track SAM 3.1 mask across all frames in the trimmed range and cache it";
+    trackMaskBtn.title = "Track SAM 3.1 mask and/or manual Edit Mask (camera pan/tilt/zoom) across the trimmed range";
     trackMaskBtn.style.cssText = "background:#6d28d9;border-color:#8b5cf6;color:#fff;";
 
     const clearMaskBtn = document.createElement("button");
@@ -2364,6 +2490,10 @@ function createH3EditUI(node) {
     clearMaskBtn.textContent = "✕";
     clearMaskBtn.title = "Clear SAM 3.1 prompt, preview, and cached mask";
 
+    for (const el of [samPromptInput, previewMaskBtn, trackMaskBtn, clearMaskBtn]) {
+        el.addEventListener("pointerdown", (e) => e.stopPropagation());
+        el.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
     samRow1.append(samPromptInput, previewMaskBtn, trackMaskBtn, clearMaskBtn);
 
     const samRow2 = document.createElement("div");
@@ -2459,26 +2589,58 @@ function createH3EditUI(node) {
         updateCursorRing();
     }
 
+    function enterPaintModeOnCurrentFrame() {
+        const curT = Number(videoEl.currentTime) || 0;
+        const trackedImg = getActiveManualMaskImage(true);
+        if (
+            trackedImg &&
+            trackedImg.complete &&
+            trackedImg.naturalWidth > 0 &&
+            (state.manualMaskRefTime < 0 || Math.abs(curT - state.manualMaskRefTime) > 0.08)
+        ) {
+            ensurePaintCanvasAspect();
+            pushPaintUndo();
+            const pctx = paintCanvas.getContext("2d");
+            pctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+            pctx.drawImage(trackedImg, 0, 0, paintCanvas.width, paintCanvas.height);
+            hasManualPaintPixels = checkPaintCanvasHasPixels();
+            state.manualMaskPng = hasManualPaintPixels ? paintCanvas.toDataURL("image/png") : "";
+            state.manualMaskRefTime = hasManualPaintPixels ? curT : -1;
+        }
+    }
+
     paintModeBtn.onclick = () => {
         state.paintMode = !state.paintMode;
-        if (state.paintMode && !state.overlayVisible) {
-            state.overlayVisible = true;
-            updateTrimUI();
+        if (state.paintMode) {
+            enterPaintModeOnCurrentFrame();
+            if (!state.overlayVisible) {
+                state.overlayVisible = true;
+                updateTrimUI();
+            }
         }
         syncPaintUI();
         syncStateToWidget();
+        renderMaskOverlay(true);
     };
     brushToolBtn.onclick = () => {
         state.paintTool = "brush";
-        if (!state.paintMode) state.paintMode = true;
+        if (!state.paintMode) {
+            state.paintMode = true;
+            enterPaintModeOnCurrentFrame();
+        }
         syncPaintUI();
         syncStateToWidget();
+        renderMaskOverlay(true);
     };
     eraserToolBtn.onclick = () => {
         state.paintTool = "eraser";
-        if (!state.paintMode) state.paintMode = true;
+        if (!state.paintMode) {
+            state.paintMode = true;
+            enterPaintModeOnCurrentFrame();
+        }
         syncPaintUI();
         syncStateToWidget();
+        renderMaskOverlay(true);
     };
     brushSizeSlider.addEventListener("input", () => {
         state.brushSize = clamp(Math.round(Number(brushSizeSlider.value) || 28), 4, 140);
@@ -2581,13 +2743,15 @@ function createH3EditUI(node) {
     const numMaskGrow = makeNumberBox(getWidget("mask_grow"), { min: -64, max: 64, step: 1, decimals: 0, fallback: 4, tip: tipMaskGrow, onChange: () => renderMaskOverlay() });
     const numMaskBlur = makeNumberBox(getWidget("mask_blur"), { min: 0, max: 64, step: 0.5, decimals: 1, fallback: 6.0, tip: tipMaskBlur, onChange: () => renderMaskOverlay() });
     const chkMaskInv = makeCheckbox(getWidget("mask_invert"), () => renderMaskOverlay(), tipMaskInv);
-
+    const tipManualTrack = "Automatically track manual Edit Mask strokes across camera pan/tilt/zoom motion from the painted frame";
+    const chkManualTrack = makeCheckbox(getWidget("manual_mask_track"), () => renderMaskOverlay(), tipManualTrack);
     const rVfxLora = makeRow("Edit LoRA", selVfxLora, tipVfxLora);
     const rVfxStr = makeRow("LoRA Str", numVfxStr.box, tipVfxStr);
     const rSamThr = makeRow("SAM Threshold", numSamThr.box, tipSamThr);
     const rMaskGrow = makeRow("Mask Grow", numMaskGrow.box, tipMaskGrow);
     const rMaskBlur = makeRow("Mask Blur", numMaskBlur.box, tipMaskBlur);
     const rMaskInv = makeRow("Mask Invert", chkMaskInv, tipMaskInv);
+    const rManualTrack = makeRow("Manual Track", chkManualTrack, tipManualTrack);
 
     const tipFgTargets = "Post-generation SAM 3.1 foreground targets that pass through protected areas (comma-separated, e.g. person, car, motorcycle, cat). Leave empty to disable";
     const tipFgThr = "SAM 3.1 score threshold for post-generation FG Passthrough (0.50 default)";
@@ -2634,6 +2798,7 @@ function createH3EditUI(node) {
         rMaskGrow,
         rMaskBlur,
         rMaskInv,
+        rManualTrack,
         Object.assign(document.createElement("div"), { className: "h3ed-div" }),
         Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "FG Passthrough (Post-SAM)" }),
         rFgTargets,
@@ -2815,7 +2980,7 @@ function createH3EditUI(node) {
 
         const maskModeVal = String(getWidget("mask_apply_mode")?.value ?? "post_composite");
         const maskOff = maskModeVal === "off";
-        for (const el of [rSamThr, rMaskGrow, rMaskBlur, rMaskInv]) el.classList.toggle("dimmed", maskOff);
+        for (const el of [rSamThr, rMaskGrow, rMaskBlur, rMaskInv, rManualTrack]) el.classList.toggle("dimmed", maskOff);
 
         const fgAllowed = maskModeVal === "post_composite" || maskModeVal === "both";
         const fgActive = fgAllowed && Boolean(String(wFgPrompt?.value ?? "").trim());
@@ -2852,6 +3017,7 @@ function createH3EditUI(node) {
         selSamCkpt.value = String(getWidget("sam3_checkpoint")?.value ?? "None");
         selMaskMode.value = String(getWidget("mask_apply_mode")?.value ?? "post_composite");
         chkMaskInv.checked = Boolean(getWidget("mask_invert")?.value);
+        chkManualTrack.checked = getWidget("manual_mask_track")?.value !== false;
         selDraft.value = String(getWidget("draft_scale")?.value ?? "auto_960");
         selSampler.value = String(getWidget("sampler_name")?.value ?? selSampler.value);
         selSched.value = String(getWidget("scheduler")?.value ?? selSched.value);
@@ -2925,16 +3091,19 @@ function createH3EditUI(node) {
         }
     }
 
-    function updatePlayhead() {
+    function updatePlayhead(timeOverride = null) {
         const dur = videoEl.duration || state.videoDuration || 0;
-        const cur = dur > 0 ? clamp(videoEl.currentTime || 0, 0, dur) : 0;
+        const rawCur = timeOverride !== null && Number.isFinite(Number(timeOverride))
+            ? Number(timeOverride)
+            : (videoEl.currentTime || 0);
+        const cur = dur > 0 ? clamp(rawCur, 0, dur) : 0;
         const frac = dur > 0 ? clamp(cur / dur, 0, 1) : 0;
         playhead.style.left = `${frac * 100}%`;
         curTimeEl.textContent = `${cur.toFixed(2)}s / ${dur.toFixed(2)}s`;
         if (!isSeekingSlider) {
             seekSlider.value = String(Math.round(frac * 1000));
         }
-        renderMaskOverlay();
+        renderMaskOverlay(true, false, cur);
     }
 
     function attachVideoByName(name, { preserveManualMask = false } = {}) {
@@ -2943,6 +3112,9 @@ function createH3EditUI(node) {
         singleMaskImg = null;
         trackMaskImgs = [];
         state.trackId = "";
+        lastSamTrackKey = "";
+        manualTrackImgs = [];
+        state.manualTrackId = "";
         if (!preserveManualMask) {
             clearManualPaint(true);
         }
@@ -2994,16 +3166,95 @@ function createH3EditUI(node) {
         drawFilmstrip();
     });
 
+    let playSyncVfcId = null;
+    let playSyncRafId = null;
+    let lastRafTime = -1;
+
+    function stopPlaySyncLoop() {
+        if (playSyncVfcId !== null && typeof videoEl.cancelVideoFrameCallback === "function") {
+            try { videoEl.cancelVideoFrameCallback(playSyncVfcId); } catch {}
+        }
+        playSyncVfcId = null;
+        if (playSyncRafId !== null) {
+            cancelAnimationFrame(playSyncRafId);
+            playSyncRafId = null;
+        }
+    }
+
+    function startPlaySyncLoop() {
+        stopPlaySyncLoop();
+        if (videoEl.paused || videoEl.ended) return;
+
+        if (typeof videoEl.requestVideoFrameCallback === "function") {
+            const onVfc = (_now, metadata) => {
+                playSyncVfcId = null;
+                if (videoEl.paused || videoEl.ended) return;
+                const dur = videoEl.duration || 0;
+                const mediaT = Number.isFinite(Number(metadata?.mediaTime)) ? Number(metadata.mediaTime) : (videoEl.currentTime || 0);
+                if (dur > 0 && mediaT >= state.trimEnd * dur) {
+                    videoEl.currentTime = state.trimStart * dur;
+                    updatePlayhead(state.trimStart * dur);
+                } else {
+                    updatePlayhead(mediaT);
+                }
+                if (!videoEl.paused && !videoEl.ended) {
+                    playSyncVfcId = videoEl.requestVideoFrameCallback(onVfc);
+                }
+            };
+            playSyncVfcId = videoEl.requestVideoFrameCallback(onVfc);
+        } else {
+            const onRaf = () => {
+                playSyncRafId = null;
+                if (videoEl.paused || videoEl.ended) return;
+                const dur = videoEl.duration || 0;
+                const cur = videoEl.currentTime || 0;
+                if (dur > 0 && cur >= state.trimEnd * dur) {
+                    videoEl.currentTime = state.trimStart * dur;
+                    lastRafTime = state.trimStart * dur;
+                    updatePlayhead(lastRafTime);
+                } else if (Math.abs(cur - lastRafTime) >= 0.004) {
+                    lastRafTime = cur;
+                    updatePlayhead(cur);
+                }
+                if (!videoEl.paused && !videoEl.ended) {
+                    playSyncRafId = requestAnimationFrame(onRaf);
+                }
+            };
+            lastRafTime = -1;
+            playSyncRafId = requestAnimationFrame(onRaf);
+        }
+    }
+
     videoEl.addEventListener("timeupdate", () => {
         const dur = videoEl.duration || 0;
         if (dur > 0 && !videoEl.paused && videoEl.currentTime >= state.trimEnd * dur) {
             videoEl.currentTime = state.trimStart * dur;
         }
+        if (videoEl.paused || (playSyncVfcId === null && playSyncRafId === null)) {
+            updatePlayhead();
+        }
+    });
+
+    videoEl.addEventListener("seeked", () => {
         updatePlayhead();
     });
 
-    videoEl.addEventListener("play", () => { playBtn.textContent = "⏸"; });
-    videoEl.addEventListener("pause", () => { playBtn.textContent = "▶"; });
+    videoEl.addEventListener("play", () => {
+        playBtn.textContent = "⏸";
+        startPlaySyncLoop();
+    });
+    videoEl.addEventListener("pause", () => {
+        playBtn.textContent = "▶";
+        stopPlaySyncLoop();
+        lastMaskRenderSig = "";
+        updatePlayhead();
+    });
+    videoEl.addEventListener("ended", () => {
+        playBtn.textContent = "▶";
+        stopPlaySyncLoop();
+        lastMaskRenderSig = "";
+        updatePlayhead();
+    });
 
     playBtn.onclick = () => {
         if (!videoEl.src) return;
@@ -3138,9 +3389,12 @@ function createH3EditUI(node) {
                 singleMaskImg = img;
                 trackMaskImgs = [];
                 state.trackId = "";
+                lastSamTrackKey = "";
+                lastMaskRenderSig = "";
+                maskCacheValid = false;
                 samStatus.textContent = `Frame #${data.frame_idx} masked`;
                 syncStateToWidget();
-                renderMaskOverlay();
+                renderMaskOverlay(true);
             };
             img.src = data.mask_png;
         } catch (err) {
@@ -3150,46 +3404,191 @@ function createH3EditUI(node) {
         }
     };
 
-    trackMaskBtn.onclick = async () => {
-        if (!state.videoName) { samStatus.textContent = "Load video first"; return; }
-        const promptStr = samPromptInput.value.trim();
-        if (!promptStr) { samStatus.textContent = "Enter SAM prompt"; return; }
-        trackMaskBtn.disabled = true;
-        samStatus.textContent = "Tracking range...";
-        try {
-            const resp = await api.fetchApi("/h3_edit/sam3_track", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    video_name: state.videoName,
-                    trim_start: state.trimStart,
-                    trim_end: state.trimEnd,
-                    sam3_checkpoint: String(getWidget("sam3_checkpoint")?.value ?? "None"),
-                    sam3_prompt: promptStr,
-                    sam3_threshold: numSamThr.commit(),
-                }),
-            });
-            const data = await resp.json();
-            if (!data.ok) throw new Error(data.error || "Track failed");
+    let isTrackingNow = false;
+    let trackCurProgress = 0;
+    let samCreepTimerId = null;
 
-            state.trackId = data.track_id;
-            state.trackStartIdx = data.start_idx;
-            state.trackEndIdx = data.end_idx;
-            state.trackTotalFrames = data.total_frames;
-            state.trackFps = data.fps || 24;
-            state.fps = data.fps || state.fps;
-            trackMaskImgs = (data.preview_masks || []).map((b64) => {
-                const im = new Image();
-                im.src = b64;
-                return im;
-            });
-            if (trackMaskImgs[0]) trackMaskImgs[0].onload = () => renderMaskOverlay();
-            samStatus.textContent = `Tracked ${data.count}f (${data.start_idx}–${data.end_idx})`;
+    function stopSamCreepTimer() {
+        if (samCreepTimerId !== null) {
+            clearInterval(samCreepTimerId);
+            samCreepTimerId = null;
+        }
+    }
+
+    function updateTrackProgressUI(msg, progress, color = null) {
+        const p = clamp(Number(progress) || 0, 0, 1);
+        trackCurProgress = p;
+        const pct = Math.round(p * 100);
+        const text = String(msg || "Tracking...");
+        const col = color || (pct >= 100 ? "#6ee7b7" : "#93c5fd");
+        samStatus.textContent = text;
+        samStatus.title = text;
+        statusText.textContent = text;
+        statusText.title = text;
+        statusText.style.color = col;
+        progFill.style.width = `${pct}%`;
+        progFill.style.background = col === "#f87171" ? "#f87171" : (pct >= 100 ? "#10b981" : "#38bdf8");
+        progPct.textContent = `${pct}%`;
+    }
+
+    trackMaskBtn.onclick = async (e) => {
+        e?.stopPropagation?.();
+        if (!state.videoName) {
+            samStatus.textContent = "Load video first";
+            statusText.textContent = "Load video first";
+            statusText.style.color = "#fbbf24";
+            return;
+        }
+
+        const promptStr = samPromptInput.value.trim();
+        const manualTrackOn = getWidget("manual_mask_track")?.value !== false;
+        if (hasManualPaintPixels) {
+            state.manualMaskPng = paintCanvas.toDataURL("image/png");
+            if (state.manualMaskRefTime < 0) {
+                state.manualMaskRefTime = Number(videoEl.currentTime) || 0;
+            }
+        }
+        const hasManual = Boolean(hasManualPaintPixels || (state.manualMaskPng && state.manualMaskPng.length > 32));
+        const canTrackManual = Boolean(hasManual && state.manualMaskPng && manualTrackOn);
+        if (!promptStr && !canTrackManual) {
+            const warn = hasManual ? "Enable Manual Track" : "Enter SAM prompt or paint mask";
+            samStatus.textContent = warn;
+            statusText.textContent = warn;
+            statusText.style.color = "#fbbf24";
+            return;
+        }
+
+        isTrackingNow = true;
+        trackMaskBtn.disabled = true;
+        const summaryParts = [];
+        try {
+            const samCkpt = String(getWidget("sam3_checkpoint")?.value ?? "None");
+            const samThr = numSamThr.commit();
+            const samKey = `${state.videoName}|${state.trimStart.toFixed(4)}|${state.trimEnd.toFixed(4)}|${samCkpt}|${promptStr}|${samThr.toFixed(3)}`;
+            const forceSam = Boolean(e?.shiftKey);
+            const samAlreadyCached = Boolean(
+                !forceSam &&
+                canTrackManual &&
+                trackMaskImgs.length > 0 &&
+                state.trackId &&
+                lastSamTrackKey === samKey
+            );
+
+            const runSam = Boolean(promptStr && !samAlreadyCached);
+            const samStart = 0.02;
+            const samEnd = canTrackManual ? 0.64 : 0.96;
+            const manStart = runSam ? 0.64 : 0.02;
+            const manEnd = 0.96;
+
+            updateTrackProgressUI(runSam ? "SAM 3.1: Starting..." : "Edit Mask: Starting...", 0.02);
+
+            if (runSam) {
+                const samCreepCeil = samStart + (samEnd - samStart) * 0.74;
+                stopSamCreepTimer();
+                samCreepTimerId = setInterval(() => {
+                    if (!isTrackingNow) { stopSamCreepTimer(); return; }
+                    if (trackCurProgress < samCreepCeil) {
+                        const nextP = trackCurProgress + Math.max(0.008, (samCreepCeil - trackCurProgress) * 0.14);
+                        updateTrackProgressUI(statusText.textContent || "SAM 3.1: Tracking...", Math.min(samCreepCeil, nextP));
+                    }
+                }, 450);
+
+                let resp, data;
+                try {
+                    resp = await api.fetchApi("/h3_edit/sam3_track", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            video_name: state.videoName,
+                            trim_start: state.trimStart,
+                            trim_end: state.trimEnd,
+                            sam3_checkpoint: samCkpt,
+                            sam3_prompt: promptStr,
+                            sam3_threshold: samThr,
+                            node_id: node.id,
+                            prog_start: samStart,
+                            prog_end: samEnd,
+                        }),
+                    });
+                    data = await resp.json();
+                } finally {
+                    stopSamCreepTimer();
+                }
+                if (!resp.ok || !data.ok) throw new Error(data.error || `SAM track failed (${resp.status})`);
+
+                state.trackId = data.track_id;
+                state.trackStartIdx = data.start_idx;
+                state.trackEndIdx = data.end_idx;
+                state.trackTotalFrames = data.total_frames;
+                state.trackFps = data.fps || 24;
+                state.fps = data.fps || state.fps;
+                lastSamTrackKey = samKey;
+                updateTrackProgressUI("SAM 3.1: Decoding preview...", samEnd);
+                trackMaskImgs = createMaskImageList(data.preview_masks);
+                const samRel = clamp(getCurrentRelFrameIdx(data.start_idx, data.total_frames), 0, Math.max(0, trackMaskImgs.length - 1));
+                await waitImageReady(trackMaskImgs[samRel] || trackMaskImgs[0]);
+                warmDecodeMaskList(trackMaskImgs);
+                summaryParts.push(`SAM ${data.count}f`);
+            } else if (samAlreadyCached) {
+                summaryParts.push(`SAM cached`);
+            }
+
+            if (canTrackManual) {
+                updateTrackProgressUI("Edit Mask: Tracking camera...", manStart);
+                const refTime = state.manualMaskRefTime >= 0 ? state.manualMaskRefTime : (Number(videoEl.currentTime) || 0);
+                const respM = await api.fetchApi("/h3_edit/manual_track", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        video_name: state.videoName,
+                        trim_start: state.trimStart,
+                        trim_end: state.trimEnd,
+                        manual_mask_png: state.manualMaskPng,
+                        ref_time_sec: refTime,
+                        node_id: node.id,
+                        prog_start: manStart,
+                        prog_end: manEnd,
+                    }),
+                });
+                if (respM.status === 404) {
+                    throw new Error("Server missing /h3_edit/manual_track (update nodes.py & restart ComfyUI)");
+                }
+                const dataM = await respM.json();
+                if (!respM.ok || !dataM.ok) throw new Error(dataM.error || `Manual track failed (${respM.status})`);
+
+                state.manualTrackId = dataM.manual_track_id;
+                state.manualTrackStartIdx = dataM.start_idx;
+                state.manualTrackEndIdx = dataM.end_idx;
+                state.manualTrackTotalFrames = dataM.total_frames;
+                state.fps = dataM.fps || state.fps;
+                updateTrackProgressUI("Edit Mask: Decoding preview...", manEnd);
+                manualTrackImgs = createMaskImageList(dataM.preview_masks);
+                const manRel = clamp(getCurrentRelFrameIdx(dataM.start_idx, dataM.total_frames), 0, Math.max(0, manualTrackImgs.length - 1));
+                await waitImageReady(manualTrackImgs[manRel] || manualTrackImgs[0]);
+                warmDecodeMaskList(manualTrackImgs);
+                if (state.paintMode) {
+                    state.paintMode = false;
+                    syncPaintUI();
+                }
+                summaryParts.push(`Paint ${dataM.count}f (${dataM.max_disp_px ?? 0}px)`);
+            }
+
+            if (!state.overlayVisible) {
+                state.overlayVisible = true;
+            }
+            lastMaskRenderSig = "";
+            maskCacheValid = false;
+            isTrackingNow = false;
+            updateTrackProgressUI(`Tracked ${summaryParts.join(" + ")}`, 1.0, "#6ee7b7");
             updateTrimUI();
-            renderMaskOverlay();
+            renderMaskOverlay(true);
         } catch (err) {
-            samStatus.textContent = `Err: ${err.message}`;
+            console.error(`[${EXT_NAME}] Track error:`, err);
+            isTrackingNow = false;
+            updateTrackProgressUI(`Err: ${err.message}`, 0.0, "#f87171");
         } finally {
+            stopSamCreepTimer();
+            isTrackingNow = false;
             trackMaskBtn.disabled = false;
         }
     };
@@ -3198,14 +3597,17 @@ function createH3EditUI(node) {
         singleMaskImg = null;
         trackMaskImgs = [];
         state.trackId = "";
+        lastSamTrackKey = "";
         samPromptInput.value = "";
         if (wSamPrompt) {
             wSamPrompt.value = "";
             wSamPrompt.callback?.("");
         }
+        lastMaskRenderSig = "";
+        maskCacheValid = false;
         samStatus.textContent = "Mask & prompt cleared";
         syncStateToWidget();
-        renderMaskOverlay();
+        renderMaskOverlay(true);
     };
 
     // Collapsible I/O Controller
@@ -3261,8 +3663,10 @@ function createH3EditUI(node) {
 
     const resetProgressUI = (label = "Idle", color = "#8bbce8") => {
         statusText.textContent = label;
+        statusText.title = label;
         statusText.style.color = color;
         progFill.style.width = "0%";
+        progFill.style.background = "#38bdf8";
         progPct.textContent = "0%";
     };
 
@@ -3279,13 +3683,23 @@ function createH3EditUI(node) {
         const d = ev?.detail || {};
         if (!matchesThisNodeId(d.node_id)) return;
         const pct = Math.round(clamp(Number(d.progress) || 0, 0, 1) * 100);
-        statusText.textContent = String(d.stage || "Processing...");
+        const stg = String(d.stage || "Processing...");
+        statusText.textContent = stg;
+        statusText.title = stg;
         statusText.style.color = pct >= 100 ? "#6ee7b7" : "#93c5fd";
         progFill.style.width = `${pct}%`;
+        progFill.style.background = pct >= 100 ? "#10b981" : "#38bdf8";
         progPct.textContent = `${pct}%`;
         if (document.activeElement !== seedInp && wSeed) {
             seedInp.value = String(Math.floor(Number(wSeed.value ?? 0)));
         }
+    };
+    const onTrackProgress = (ev) => {
+        if (!isLiveGraphNode(node)) return;
+        const d = ev?.detail || {};
+        if (!matchesThisNodeId(d.node_id)) return;
+        const p = clamp(Number(d.progress) || 0, 0, 1);
+        updateTrackProgressUI(String(d.stage || "Tracking..."), Math.max(trackCurProgress, p));
     };
     const onExecInterrupted = () => {
         if (!isLiveGraphNode(node)) return;
@@ -3298,6 +3712,7 @@ function createH3EditUI(node) {
         resetProgressUI("Error", "#f87171");
     };
     api?.addEventListener?.("h3_edit_progress", onProgress);
+    api?.addEventListener?.("h3_edit_track_progress", onTrackProgress);
     api?.addEventListener?.("execution_interrupted", onExecInterrupted);
     api?.addEventListener?.("execution_error", onExecError);
 
@@ -3333,6 +3748,8 @@ function createH3EditUI(node) {
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
         stripJobId++;
+        stopPlaySyncLoop();
+        stopSamCreepTimer();
         if (overlayRafId !== null) {
             cancelAnimationFrame(overlayRafId);
             overlayRafId = null;
@@ -3349,6 +3766,7 @@ function createH3EditUI(node) {
         ioCtrl.destroy();
         resizeObs.disconnect();
         api?.removeEventListener?.("h3_edit_progress", onProgress);
+        api?.removeEventListener?.("h3_edit_track_progress", onTrackProgress);
         api?.removeEventListener?.("execution_interrupted", onExecInterrupted);
         api?.removeEventListener?.("execution_error", onExecError);
         return prevOnRemoved?.apply(this, arguments);

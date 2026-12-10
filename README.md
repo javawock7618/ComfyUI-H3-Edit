@@ -6,6 +6,22 @@ An all-in-one **MiniMax-H3** video editing custom node for ComfyUI featuring an 
 
 ---
 
+## What's New in v0.2.0
+
+### Camera-Motion Tracking for Manual `Edit Mask` (`Manual Track`) + Frame-Accurate Preview Sync
+- **Automatic Bidirectional Camera Tracking for Painted Masks (`/h3_edit/manual_track`)**:
+  - Enable **`Manual Track`** (ON by default in the `Edit / Mask` tab) to automatically track manual `Brush` additions and `Eraser` carvings across camera pan, tilt, zoom, and perspective motion from the frame you painted on.
+  - Uses CLAHE-enhanced grayscale, Hanning-windowed coarse phase correlation, forward-backward pyramidal Lucas-Kanade optical flow (`OPTFLOW_USE_INITIAL_FLOW`), and RANSAC partial-affine / homography estimation with premultiplied alpha warping so edges stay crisp even during fast blurry pans and dark indoor scenes.
+  - Clicking **`🎬 Track`** now tracks both SAM 3.1 and manual `Edit Mask` strokes together (skipping redundant SAM 3.1 re-runs when SAM parameters are unchanged; `Shift + Click` forces full SAM re-track) and caches the result for Queue execution.
+- **Real-Time Tracking Progress Bar (`h3_edit_track_progress`)**:
+  - Displays live per-stage and per-frame tracking progress (`SAM 3.1` & `Edit Mask`) directly on the node's top status text and progress bar without interfering with ComfyUI's Queue execution state.
+- **Frame-Accurate Video Preview Sync (`requestVideoFrameCallback`)**:
+  - Switched mask overlay playback sync from ~4 Hz `timeupdate` to per-frame `requestVideoFrameCallback` (with `requestAnimationFrame` fallback) and background mask pre-decoding so tracked masks follow video playback smoothly without stutter.
+- **Completion Status Bar Cleanup**:
+  - Fixed a regression where ghost execution recovery re-opened ComfyUI's top progress bar at `Total: 0%` after completion.
+
+---
+
 ## What's New in v0.1.9
 
 ### Downstream Output Auto-Recovery (`/history` `executed` Replay) & Progress Bar Hardening
@@ -168,6 +184,11 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.0**
+  - Added bidirectional camera-motion tracking for manual `Edit Mask` (`Brush` & `Eraser`) strokes (`Manual Track` toggle & `/h3_edit/manual_track` endpoint) with CLAHE + Hanning phase-correlation seeded LK optical flow + RANSAC partial-affine/homography and premultiplied alpha warping.
+  - Added real-time tracking progress reporting (`h3_edit_track_progress`) on the node's top bar and progress bar, plus SAM cache reuse when re-tracking manual edits.
+  - Upgraded mask preview playback to frame-accurate `requestVideoFrameCallback` sync with background frame pre-decoding for stutter-free tracking playback.
+  - Fixed ComfyUI top progress bar staying open at `Total: 0%` after ghost execution recovery.
 - **v0.1.9**
   - Added `/history` `executed` output replay to automatically restore dropped downstream video previews (`jvX-Preview Video`, `jvX-Video Saver`, `Save Video`, etc.) after long-running executions.
   - Hardened stuck progress bar recovery (`Total: 95%` / `0 active`) with resolved `prompt_id` cleanup and extended downstream encoding wait (~60s).

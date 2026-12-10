@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import gc
+import hashlib
 import io
 import json
 import math
@@ -48,6 +49,7 @@ _REFINE_MAX_SHIFT = 5.0
 
 _SAM3_MODEL_CACHE = {}
 _TRACK_CACHE = {}
+_MANUAL_TRACK_CACHE = {}
 
 
 def _send_progress(node_id, stage, progress):
@@ -66,6 +68,25 @@ def _send_progress(node_id, stage, progress):
         if prompt_id:
             payload["prompt_id"] = str(prompt_id)
         srv.send_sync("h3_edit_progress", payload)
+    except Exception:
+        pass
+
+
+def _send_track_progress(node_id, stage, progress):
+    """Send live tracking progress to the node's own top bar & SAM status via a dedicated event
+    that does NOT interfere with ComfyUI Queue execution recovery."""
+    if PromptServer is None or node_id is None:
+        return
+    try:
+        srv = getattr(PromptServer, "instance", None)
+        if srv is None:
+            return
+        payload = {
+            "node_id": str(node_id),
+            "stage": str(stage),
+            "progress": float(max(0.0, min(1.0, progress))),
+        }
+        srv.send_sync("h3_edit_track_progress", payload)
     except Exception:
         pass
 
@@ -717,6 +738,343 @@ def _decode_manual_mask_rgba(data_url: str, target_h: int, target_w: int):
     except Exception as e:
         print(f"{LOG_PREFIX} Manual mask decode warning: {e}")
         return None, None
+
+
+
+
+def _is_valid_step_homography(H: np.ndarray, w: int, h: int, max_persp: float = 1.2e-3) -> bool:
+    if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return False
+    if abs(float(H[2, 2])) < 1e-6:
+        return False
+    Hn = H / float(H[2, 2])
+    if abs(float(Hn[2, 0])) > max_persp or abs(float(Hn[2, 1])) > max_persp:
+        return False
+    corners = np.array([[[0.0, 0.0]], [[float(w), 0.0]], [[float(w), float(h)]], [[0.0, float(h)]]], dtype=np.float32)
+    warped = cv2.perspectiveTransform(corners, Hn).reshape(4, 2)
+    if not np.all(np.isfinite(warped)):
+        return False
+    x = warped[:, 0]
+    y = warped[:, 1]
+    area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    orig_area = float(max(1, w * h))
+    ratio = area / orig_area
+    if ratio < 0.55 or ratio > 1.80:
+        return False
+    for k in range(4):
+        p0 = warped[k]
+        p1 = warped[(k + 1) % 4]
+        p2 = warped[(k + 2) % 4]
+        cross = float((p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0]))
+        if cross <= 0.0:
+            return False
+    return True
+
+
+def _is_valid_cum_homography(H: np.ndarray, w: int, h: int) -> bool:
+    if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return False
+    if abs(float(H[2, 2])) < 1e-6:
+        return False
+    Hn = H / float(H[2, 2])
+    corners = np.array([[[0.0, 0.0]], [[float(w), 0.0]], [[float(w), float(h)]], [[0.0, float(h)]]], dtype=np.float32)
+    warped = cv2.perspectiveTransform(corners, Hn).reshape(4, 2)
+    if not np.all(np.isfinite(warped)):
+        return False
+    x = warped[:, 0]
+    y = warped[:, 1]
+    area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    orig_area = float(max(1, w * h))
+    ratio = area / orig_area
+    if ratio < 0.12 or ratio > 8.0:
+        return False
+    for k in range(4):
+        p0 = warped[k]
+        p1 = warped[(k + 1) % 4]
+        p2 = warped[(k + 2) % 4]
+        cross = float((p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0]))
+        if cross <= 0.0:
+            return False
+    return True
+
+
+def _run_fb_lk(prev_gray: np.ndarray, curr_gray: np.ndarray, pts0: np.ndarray, init_shift=None):
+    """Forward-backward checked pyramidal LK optical flow with optional initial translation flow."""
+    lk_base = dict(
+        winSize=(31, 31),
+        maxLevel=4,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+    )
+    if init_shift is not None:
+        dx0, dy0 = float(init_shift[0]), float(init_shift[1])
+        pts1_init = pts0.copy()
+        pts1_init[:, 0, 0] += dx0
+        pts1_init[:, 0, 1] += dy0
+        pts1, st1, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray, curr_gray, pts0, pts1_init, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk_base
+        )
+    else:
+        pts1, st1, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts0, None, **lk_base)
+
+    if pts1 is None or st1 is None:
+        return np.empty((0, 2), dtype=np.float32), np.empty((0, 2), dtype=np.float32)
+
+    if init_shift is not None:
+        dx0, dy0 = float(init_shift[0]), float(init_shift[1])
+        pts0_init = pts1.copy()
+        pts0_init[:, 0, 0] -= dx0
+        pts0_init[:, 0, 1] -= dy0
+        pts0_back, st2, _ = cv2.calcOpticalFlowPyrLK(
+            curr_gray, prev_gray, pts1, pts0_init, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk_base
+        )
+    else:
+        pts0_back, st2, _ = cv2.calcOpticalFlowPyrLK(curr_gray, prev_gray, pts1, None, **lk_base)
+
+    if pts0_back is None or st2 is None:
+        return np.empty((0, 2), dtype=np.float32), np.empty((0, 2), dtype=np.float32)
+
+    fb_err = np.linalg.norm((pts0 - pts0_back).reshape(-1, 2), axis=1)
+    good = (st1.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb_err < 3.0)
+    return pts0.reshape(-1, 2)[good], pts1.reshape(-1, 2)[good]
+
+
+def _estimate_frame_motion_h(prev_gray: np.ndarray, curr_gray: np.ndarray, hann: np.ndarray = None) -> np.ndarray:
+    """Estimate dominant camera motion 3x3 homography (prev -> curr) robustly across fast pans,
+    motion blur, and dark indoor scenes with foreground subjects:
+      1. Coarse translation via Hanning-windowed phaseCorrelate
+      2. Pyramidal LK optical flow seeded with coarse shift (and compared with zero-init LK)
+      3. Safe Homography (mild perspective only) -> Partial Affine (RANSAC) -> PhaseCorrelate fallback."""
+    eye = np.eye(3, dtype=np.float64)
+    if cv2 is None:
+        return eye
+    h, w = prev_gray.shape[:2]
+
+    # Step 1: Coarse translation via Hanning-windowed phaseCorrelate (immune to fast pan + motion blur)
+    pc_shift = None
+    pc_resp = 0.0
+    try:
+        if hann is None:
+            hann = cv2.createHanningWindow((w, h), cv2.CV_32F)
+        shift, response = cv2.phaseCorrelate(prev_gray.astype(np.float32), curr_gray.astype(np.float32), hann)
+        if np.isfinite(shift[0]) and np.isfinite(shift[1]):
+            dx0, dy0 = float(shift[0]), float(shift[1])
+            if abs(dx0) < w * 0.38 and abs(dy0) < h * 0.38:
+                pc_shift = (dx0, dy0)
+                pc_resp = float(response)
+    except Exception:
+        pass
+
+    # Step 2: Detect features & run FB-checked LK (seeded with coarse shift if significant)
+    pts0 = cv2.goodFeaturesToTrack(
+        prev_gray,
+        maxCorners=500,
+        qualityLevel=0.008,
+        minDistance=max(6, min(w, h) // 42),
+        blockSize=7,
+    )
+    if pts0 is not None and len(pts0) >= 6:
+        p0_a, p1_a = _run_fb_lk(prev_gray, curr_gray, pts0, init_shift=None)
+        if pc_shift is not None and pc_resp >= 0.08 and math.hypot(pc_shift[0], pc_shift[1]) >= 2.0:
+            p0_b, p1_b = _run_fb_lk(prev_gray, curr_gray, pts0, init_shift=pc_shift)
+            if len(p0_b) >= len(p0_a):
+                p0, p1 = p0_b, p1_b
+            else:
+                p0, p1 = p0_a, p1_a
+        else:
+            p0, p1 = p0_a, p1_a
+
+        if len(p0) >= 6:
+            # Deadzone for static cameras to avoid micro-jitter
+            med_disp = float(np.median(np.linalg.norm(p1 - p0, axis=1)))
+            if med_disp < 0.25 and (pc_shift is None or pc_resp < 0.20 or math.hypot(pc_shift[0], pc_shift[1]) < 0.5):
+                return eye
+
+            # 2a. Try full homography only when strongly supported with mild perspective (prevents bowtie/drift)
+            if len(p0) >= 16:
+                H, inliers = cv2.findHomography(p0, p1, cv2.RANSAC, 4.0)
+                if H is not None and inliers is not None:
+                    inlier_cnt = int(inliers.sum())
+                    inlier_ratio = float(inlier_cnt) / float(len(p0))
+                    if inlier_cnt >= 14 and inlier_ratio >= 0.35 and _is_valid_step_homography(H, w, h, max_persp=6.0e-4):
+                        return H.astype(np.float64) / float(H[2, 2])
+
+            # 2b. Partial affine (translation + rotation + uniform scale): very stable on fast pans / foreground subjects
+            M, inliers = cv2.estimateAffinePartial2D(p0, p1, method=cv2.RANSAC, ransacReprojThreshold=4.0)
+            if M is not None and np.all(np.isfinite(M)):
+                inlier_cnt = int(inliers.sum()) if inliers is not None else len(p0)
+                if inlier_cnt >= 5:
+                    H_aff = np.eye(3, dtype=np.float64)
+                    H_aff[:2, :] = M
+                    if _is_valid_step_homography(H_aff, w, h):
+                        return H_aff
+
+    # Step 3: Fallback to Hanning-windowed phaseCorrelate translation (never drops fast blurry pans to identity)
+    if pc_shift is not None and pc_resp >= 0.08:
+        dx, dy = pc_shift
+        if (dx * dx + dy * dy) >= 0.0625:
+            H_tr = np.eye(3, dtype=np.float64)
+            H_tr[0, 2] = dx
+            H_tr[1, 2] = dy
+            return H_tr
+
+    return eye
+
+
+def _track_manual_mask_camera_motion(
+    seg_frames_bhwc: torch.Tensor,
+    manual_val_hw: torch.Tensor,
+    manual_alpha_hw: torch.Tensor,
+    ref_idx: int = 0,
+    progress_cb=None,
+):
+    """Warps a manually painted RGBA mask (val_hw, alpha_hw) drawn on frame `ref_idx` across all frames
+    of `seg_frames_bhwc` [F, H, W, C] by tracking camera pan/tilt/zoom/perspective bidirectionally.
+    Uses CLAHE-enhanced grayscale + coarse-to-fine LK/RANSAC + premultiplied alpha warping so edges
+    stay crisp and fast blurry pans remain locked.
+    Returns (val_bhw, alpha_bhw, max_disp_px)."""
+    f_count, orig_h, orig_w = int(seg_frames_bhwc.shape[0]), int(seg_frames_bhwc.shape[1]), int(seg_frames_bhwc.shape[2])
+    ref_i = max(0, min(f_count - 1, int(ref_idx)))
+
+    if f_count <= 1 or cv2 is None:
+        return (
+            manual_val_hw.unsqueeze(0).repeat(f_count, 1, 1).contiguous(),
+            manual_alpha_hw.unsqueeze(0).repeat(f_count, 1, 1).contiguous(),
+            0.0,
+        )
+
+    # Downscale frames to max side 480px grayscale + CLAHE for dark indoor scenes
+    long_side = max(orig_w, orig_h)
+    scale = min(1.0, 480.0 / float(max(1, long_side)))
+    sw = max(64, int(round(orig_w * scale)))
+    sh = max(64, int(round(orig_h * scale)))
+
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    hann = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
+
+    def _emit_cb(stage_txt: str, frac: float):
+        if callable(progress_cb):
+            try:
+                progress_cb(stage_txt, float(max(0.0, min(1.0, frac))))
+            except Exception:
+                pass
+
+    grays = []
+    frames_np = seg_frames_bhwc[:, :, :, :3].detach().cpu().numpy()
+    prep_step = max(1, f_count // 6)
+    for i in range(f_count):
+        rgb_u8 = (frames_np[i] * 255.0).clip(0, 255).astype(np.uint8)
+        g = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
+        if sw != orig_w or sh != orig_h:
+            g = cv2.resize(g, (sw, sh), interpolation=cv2.INTER_AREA)
+        g = clahe.apply(g)
+        grays.append(g)
+        if (i + 1) % prep_step == 0 or i == f_count - 1:
+            _emit_cb(f"Preparing frames ({i + 1}/{f_count})...", 0.20 * ((i + 1) / float(f_count)))
+
+    H_cum = [None] * f_count
+    H_cum[ref_i] = np.eye(3, dtype=np.float64)
+
+    total_motion_steps = max(1, f_count - 1)
+    motion_done = 0
+    motion_report_step = max(1, total_motion_steps // 16)
+
+    # Forward propagation: ref_i -> f_count - 1
+    for i in range(ref_i + 1, f_count):
+        H_step = _estimate_frame_motion_h(grays[i - 1], grays[i], hann=hann)
+        H_next = H_step @ H_cum[i - 1]
+        if abs(float(H_next[2, 2])) > 1e-6:
+            H_next = H_next / float(H_next[2, 2])
+        if _is_valid_cum_homography(H_next, sw, sh):
+            H_cum[i] = H_next
+        else:
+            H_cum[i] = H_cum[i - 1].copy()
+        motion_done += 1
+        if motion_done % motion_report_step == 0 or motion_done == total_motion_steps:
+            _emit_cb(
+                f"Camera tracking ({motion_done}/{total_motion_steps}f)...",
+                0.20 + 0.55 * (motion_done / float(total_motion_steps)),
+            )
+
+    # Backward propagation: ref_i -> 0
+    for i in range(ref_i - 1, -1, -1):
+        H_step = _estimate_frame_motion_h(grays[i + 1], grays[i], hann=hann)
+        H_prev = H_step @ H_cum[i + 1]
+        if abs(float(H_prev[2, 2])) > 1e-6:
+            H_prev = H_prev / float(H_prev[2, 2])
+        if _is_valid_cum_homography(H_prev, sw, sh):
+            H_cum[i] = H_prev
+        else:
+            H_cum[i] = H_cum[i + 1].copy()
+        motion_done += 1
+        if motion_done % motion_report_step == 0 or motion_done == total_motion_steps:
+            _emit_cb(
+                f"Camera tracking ({motion_done}/{total_motion_steps}f)...",
+                0.20 + 0.55 * (motion_done / float(total_motion_steps)),
+            )
+
+    # Scale matrices from tracking resolution (sw, sh) back to full mask resolution (orig_w, orig_h)
+    sx = float(sw) / float(max(1, orig_w))
+    sy = float(sh) / float(max(1, orig_h))
+    S = np.diag([sx, sy, 1.0])
+    S_inv = np.diag([1.0 / sx, 1.0 / sy, 1.0])
+
+    val_ref_np = manual_val_hw.detach().cpu().numpy().astype(np.float32)
+    alpha_ref_np = manual_alpha_hw.detach().cpu().numpy().astype(np.float32)
+    premul_ref_np = (val_ref_np * alpha_ref_np).astype(np.float32)
+
+    out_val = np.zeros((f_count, orig_h, orig_w), dtype=np.float32)
+    out_alpha = np.zeros((f_count, orig_h, orig_w), dtype=np.float32)
+
+    center_pt = np.array([[[orig_w * 0.5, orig_h * 0.5]]], dtype=np.float32)
+    max_disp_px = 0.0
+
+    warp_report_step = max(1, f_count // 8)
+    for i in range(f_count):
+        if i == ref_i:
+            out_val[i] = val_ref_np
+            out_alpha[i] = alpha_ref_np
+            if (i + 1) % warp_report_step == 0 or i == f_count - 1:
+                _emit_cb(f"Warping mask ({i + 1}/{f_count}f)...", 0.75 + 0.25 * ((i + 1) / float(f_count)))
+            continue
+        H_full = S_inv @ H_cum[i] @ S
+        if abs(float(H_full[2, 2])) > 1e-6:
+            H_full = H_full / float(H_full[2, 2])
+        try:
+            moved_c = cv2.perspectiveTransform(center_pt, H_full.astype(np.float64))[0, 0]
+            disp = float(math.hypot(float(moved_c[0]) - orig_w * 0.5, float(moved_c[1]) - orig_h * 0.5))
+            if disp > max_disp_px:
+                max_disp_px = disp
+        except Exception:
+            pass
+
+        w_premul = cv2.warpPerspective(
+            premul_ref_np,
+            H_full,
+            (orig_w, orig_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        w_alpha = cv2.warpPerspective(
+            alpha_ref_np,
+            H_full,
+            (orig_w, orig_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        w_alpha_c = np.clip(w_alpha, 0.0, 1.0)
+        w_val_c = np.where(w_alpha_c > 1e-4, np.clip(w_premul / np.maximum(w_alpha_c, 1e-4), 0.0, 1.0), 0.0)
+        out_val[i] = w_val_c
+        out_alpha[i] = w_alpha_c
+        if (i + 1) % warp_report_step == 0 or i == f_count - 1:
+            _emit_cb(f"Warping mask ({i + 1}/{f_count}f)...", 0.75 + 0.25 * ((i + 1) / float(f_count)))
+
+    return (
+        torch.from_numpy(out_val),
+        torch.from_numpy(out_alpha),
+        max_disp_px,
+    )
 
 
 def _clamp_h3_refine_shift(model, max_shift: float = _REFINE_MAX_SHIFT):
@@ -1671,6 +2029,7 @@ class ComfyUIH3Edit:
                 "fg_passthrough_threshold": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "SAM 3.1 detection score threshold for post-generation foreground passthrough."}),
                 "fg_passthrough_blur": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Tight edge feather radius (px) for foreground passthrough silhouettes."}),
                 "fg_diff_gate": ("FLOAT", {"default": 0.08, "min": 0.0, "max": 0.50, "step": 0.01, "tooltip": "Blob-level low-frequency diff gate vs original video (0.00 = OFF). Rejects static poster/sign false positives while preserving moving foreground silhouettes."}),
+                "manual_mask_track": ("BOOLEAN", {"default": True, "tooltip": "Automatically track manual Edit Mask strokes across camera pan/tilt/zoom motion from the painted reference frame."}),
             },
             "optional": {
                 "prompt_input": ("STRING", {"forceInput": True, "tooltip": "Optional external prompt override."}),
@@ -1725,6 +2084,7 @@ class ComfyUIH3Edit:
         fg_passthrough_threshold=0.50,
         fg_passthrough_blur=1.5,
         fg_diff_gate=0.08,
+        manual_mask_track=True,
         prompt_input=None,
         ref_image=None,
         latent_upscale_model=None,
@@ -1795,8 +2155,9 @@ class ComfyUIH3Edit:
                 )
                 has_sam_mask = True
 
+            manual_png_str = str(st.get("manualMaskPng", "") or "")
             manual_val, manual_alpha = _decode_manual_mask_rgba(
-                str(st.get("manualMaskPng", "") or ""),
+                manual_png_str,
                 orig_h,
                 orig_w,
             )
@@ -1804,8 +2165,46 @@ class ComfyUIH3Edit:
                 has_manual_mask = True
                 if raw_mask_seg is None:
                     raw_mask_seg = torch.zeros((seg_len, orig_h, orig_w), dtype=torch.float32)
-                mv = manual_val.unsqueeze(0)
-                ma = manual_alpha.unsqueeze(0)
+
+                if bool(manual_mask_track) and seg_len > 1 and cv2 is not None:
+                    ref_time_raw = st.get("manualMaskRefTime", -1)
+                    try:
+                        ref_time_f = float(ref_time_raw)
+                    except Exception:
+                        ref_time_f = -1.0
+                    if ref_time_f >= 0.0:
+                        ref_global_idx = max(0, min(total_frames - 1, int(round(ref_time_f * fps))))
+                        ref_rel_idx = max(0, min(seg_len - 1, ref_global_idx - start_idx))
+                    else:
+                        ref_rel_idx = 0
+
+                    m_track_id = str(st.get("manualTrackId", "") or "")
+                    m_hash = hashlib.md5(manual_png_str.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                    m_cached = _MANUAL_TRACK_CACHE.get(m_track_id) if m_track_id else None
+                    if (
+                        m_cached is not None
+                        and m_cached.get("video_path") == video_path
+                        and m_cached.get("start_idx") == start_idx
+                        and m_cached.get("end_idx") == end_idx
+                        and m_cached.get("ref_idx") == ref_rel_idx
+                        and m_cached.get("mask_hash") == m_hash
+                    ):
+                        mv = torch.from_numpy(np.stack(m_cached["val_u8"], axis=0).astype(np.float32) / 255.0)
+                        ma = torch.from_numpy(np.stack(m_cached["alpha_u8"], axis=0).astype(np.float32) / 255.0)
+                        print(f"{LOG_PREFIX} Manual mask camera track cache hit: ref_rel=#{ref_rel_idx}, {seg_len}f")
+                    else:
+                        _send_progress(unique_id, "Tracking manual mask (camera motion)...", 0.17)
+                        mv, ma, max_disp = _track_manual_mask_camera_motion(
+                            seg_orig, manual_val, manual_alpha, ref_idx=ref_rel_idx
+                        )
+                        print(
+                            f"{LOG_PREFIX} Manual mask camera tracked: ref_rel=#{ref_rel_idx}, "
+                            f"{seg_len}f, max_disp={max_disp:.1f}px"
+                        )
+                else:
+                    mv = manual_val.unsqueeze(0)
+                    ma = manual_alpha.unsqueeze(0)
+
                 raw_mask_seg = (raw_mask_seg * (1.0 - ma) + mv * ma).clamp(0.0, 1.0)
 
             has_any_mask = has_sam_mask or has_manual_mask
@@ -2236,6 +2635,12 @@ if PromptServer is not None and web is not None:
             sam3_ckpt = str(body.get("sam3_checkpoint", "None") or "None")
             sam3_prompt = str(body.get("sam3_prompt", "") or "").strip()
             sam3_threshold = _safe_float(body.get("sam3_threshold", 0.50), default=0.50, lo=0.0, hi=1.0)
+            node_id = body.get("node_id")
+            p0 = _safe_float(body.get("prog_start", 0.0), default=0.0, lo=0.0, hi=1.0)
+            p1 = _safe_float(body.get("prog_end", 1.0), default=1.0, lo=p0, hi=1.0)
+
+            def _emit(stage_txt: str, local_frac: float):
+                _send_track_progress(node_id, stage_txt, p0 + (p1 - p0) * max(0.0, min(1.0, local_frac)))
 
             video_path = _resolve_video_path(video_name)
             if not video_path:
@@ -2244,11 +2649,13 @@ if PromptServer is not None and web is not None:
                 return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
 
             def _do_track():
+                _emit("SAM 3.1: Loading video...", 0.06)
                 f_frames, v_fps, o_w, o_h = _read_video_frames(video_path)
                 tot = f_frames.shape[0]
                 s_idx = max(0, min(tot - 1, int(round(max(0.0, min(0.99, trim_start)) * (tot - 1)))))
                 e_idx = max(s_idx + 1, min(tot, int(round(max(trim_start + 0.01, min(1.0, trim_end)) * tot))))
                 seg = f_frames[s_idx:e_idx]
+                _emit(f"SAM 3.1: Tracking {seg.shape[0]}f...", 0.16)
                 m_t = _run_native_sam3_track(
                     seg,
                     sam3_prompt=sam3_prompt,
@@ -2256,6 +2663,7 @@ if PromptServer is not None and web is not None:
                     sam3_threshold=sam3_threshold,
                     from_http=True,
                 )
+                _emit("SAM 3.1: Preparing masks...", 0.78)
                 m_u8 = [(m_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(m_t.shape[0])]
                 return v_fps, o_w, o_h, tot, s_idx, e_idx, m_u8
 
@@ -2279,11 +2687,15 @@ if PromptServer is not None and web is not None:
             preview_w = min(orig_w, 480)
             preview_h = max(16, int(round(orig_h * (preview_w / float(orig_w)))))
             preview_pngs = []
-            for m in masks_u8:
+            n_masks = max(1, len(masks_u8))
+            enc_step = max(1, n_masks // 8)
+            for idx_m, m in enumerate(masks_u8):
                 pil = Image.fromarray(m, mode="L").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
                 buf = io.BytesIO()
                 pil.save(buf, format="PNG", optimize=True)
                 preview_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+                if (idx_m + 1) % enc_step == 0 or idx_m == n_masks - 1:
+                    _emit(f"SAM 3.1: Preview ({idx_m + 1}/{n_masks}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_masks)))
 
             return web.json_response({
                 "ok": True,
@@ -2294,6 +2706,118 @@ if PromptServer is not None and web is not None:
                 "fps": fps,
                 "count": len(masks_u8),
                 "preview_masks": preview_pngs,
+            })
+        except Exception as e:
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+
+    @routes.post("/h3_edit/manual_track")
+    async def h3_edit_manual_track(request):
+        try:
+            body = await request.json()
+            video_name = str(body.get("video_name", "") or "")
+            trim_start = float(body.get("trim_start", 0.0) or 0.0)
+            trim_end = float(body.get("trim_end", 1.0) or 1.0)
+            manual_mask_png = str(body.get("manual_mask_png", "") or "")
+            ref_time_sec = float(body.get("ref_time_sec", -1.0) if body.get("ref_time_sec") is not None else -1.0)
+            node_id = body.get("node_id")
+            p0 = _safe_float(body.get("prog_start", 0.0), default=0.0, lo=0.0, hi=1.0)
+            p1 = _safe_float(body.get("prog_end", 1.0), default=1.0, lo=p0, hi=1.0)
+
+            def _emit(stage_txt: str, local_frac: float):
+                _send_track_progress(node_id, stage_txt, p0 + (p1 - p0) * max(0.0, min(1.0, local_frac)))
+
+            video_path = _resolve_video_path(video_name)
+            if not video_path:
+                return web.json_response({"ok": False, "error": f"Video not found: {video_name}"}, status=400)
+            if not manual_mask_png.strip():
+                return web.json_response({"ok": False, "error": "Manual mask is empty."}, status=400)
+            if cv2 is None:
+                return web.json_response({"ok": False, "error": "OpenCV (cv2) is required for camera-motion manual mask tracking."}, status=500)
+
+            def _do_manual_track():
+                _emit("Edit Mask: Loading video...", 0.05)
+                f_frames, v_fps, o_w, o_h = _read_video_frames(video_path)
+                tot = f_frames.shape[0]
+                s_idx = max(0, min(tot - 1, int(round(max(0.0, min(0.99, trim_start)) * (tot - 1)))))
+                e_idx = max(s_idx + 1, min(tot, int(round(max(trim_start + 0.01, min(1.0, trim_end)) * tot))))
+                seg = f_frames[s_idx:e_idx]
+                seg_len = seg.shape[0]
+                if ref_time_sec >= 0.0:
+                    ref_global = max(0, min(tot - 1, int(round(ref_time_sec * v_fps))))
+                    ref_rel = max(0, min(seg_len - 1, ref_global - s_idx))
+                else:
+                    ref_rel = 0
+
+                m_val, m_alpha = _decode_manual_mask_rgba(manual_mask_png, o_h, o_w)
+                if m_val is None or m_alpha is None:
+                    raise ValueError("Manual mask has no painted pixels.")
+
+                val_bhw, alpha_bhw, max_disp = _track_manual_mask_camera_motion(
+                    seg,
+                    m_val,
+                    m_alpha,
+                    ref_idx=ref_rel,
+                    progress_cb=lambda st_txt, f_val: _emit(f"Edit Mask: {st_txt}", 0.10 + 0.70 * f_val),
+                )
+                val_u8 = [(val_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
+                alpha_u8 = [(alpha_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
+                return v_fps, o_w, o_h, tot, s_idx, e_idx, ref_rel, max_disp, val_u8, alpha_u8
+
+            fps, orig_w, orig_h, total, start_idx, end_idx, ref_rel, max_disp, val_u8, alpha_u8 = await asyncio.to_thread(_do_manual_track)
+            m_track_id = uuid.uuid4().hex[:12]
+            m_hash = hashlib.md5(manual_mask_png.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+            if len(_MANUAL_TRACK_CACHE) >= 4:
+                _MANUAL_TRACK_CACHE.pop(next(iter(_MANUAL_TRACK_CACHE)), None)
+
+            _MANUAL_TRACK_CACHE[m_track_id] = {
+                "video_path": video_path,
+                "start_idx": start_idx,
+                "end_idx": end_idx,
+                "total_frames": total,
+                "fps": fps,
+                "ref_idx": ref_rel,
+                "mask_hash": m_hash,
+                "val_u8": val_u8,
+                "alpha_u8": alpha_u8,
+            }
+
+            preview_w = min(orig_w, 480)
+            preview_h = max(16, int(round(orig_h * (preview_w / float(orig_w)))))
+            preview_rgba_pngs = []
+            n_m = max(1, len(val_u8))
+            enc_step = max(1, n_m // 8)
+            for idx_m, (v_arr, a_arr) in enumerate(zip(val_u8, alpha_u8)):
+                rgba = np.stack([v_arr, v_arr, v_arr, a_arr], axis=-1)
+                pil = Image.fromarray(rgba, mode="RGBA").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                pil.save(buf, format="PNG", optimize=True)
+                preview_rgba_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+                if (idx_m + 1) % enc_step == 0 or idx_m == n_m - 1:
+                    _emit(f"Edit Mask: Preview ({idx_m + 1}/{n_m}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_m)))
+
+            ref_v = val_u8[ref_rel] if 0 <= ref_rel < len(val_u8) else val_u8[0]
+            ref_a = alpha_u8[ref_rel] if 0 <= ref_rel < len(alpha_u8) else alpha_u8[0]
+            brush_px = int(((ref_a > 127) & (ref_v > 127)).sum())
+            eraser_px = int(((ref_a > 127) & (ref_v <= 127)).sum())
+            print(
+                f"{LOG_PREFIX} /h3_edit/manual_track OK: id={m_track_id}, "
+                f"range=[{start_idx}:{end_idx}) ({len(val_u8)}f), ref_rel=#{ref_rel}, "
+                f"brush_px={brush_px}, eraser_px={eraser_px}, max_disp={max_disp:.1f}px"
+            )
+            return web.json_response({
+                "ok": True,
+                "manual_track_id": m_track_id,
+                "start_idx": start_idx,
+                "end_idx": end_idx,
+                "total_frames": total,
+                "fps": fps,
+                "ref_idx": ref_rel,
+                "max_disp_px": round(float(max_disp), 1),
+                "count": len(val_u8),
+                "preview_masks": preview_rgba_pngs,
             })
         except Exception as e:
             traceback.print_exc()

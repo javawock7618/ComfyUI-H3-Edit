@@ -6,6 +6,22 @@ ComfyUI 向けのオールインワン **MiniMax-H3** 動画編集カスタム�
 
 ---
 
+## v0.2.0 の新機能
+
+### 手動 `Edit Mask` のカメラ移動自動追随（`Manual Track`）＋ フレーム同期プレビュー＆進捗バー対応
+- **手動ペイントマスクの双方向カメラ追随（`/h3_edit/manual_track`）**：
+  - `Edit / Mask` タブに **`Manual Track`**（既定 ON）を追加し、`Edit Mask` で塗った `Brush`（追加）および `Eraser`（SAM 3.1 マスク削り）を描画フレーム基準で前後双方向へ自動追随できるようになりました。
+  - CLAHE コントラスト強調 ＋ Hanning 窓付き位相相関による粗推定 ＋ 初期フロー付きピラミッド LK オプティカルフロー ＋ RANSAC 部分アフィン／ホモグラフィ推定、およびプレマルチプライド補間ワープにより、暗い室内や高速パンのモーションブラー下でも境界を鮮明に保ったまま追随します。
+  - **`🎬 Track`** ボタンが SAM 3.1 と手動 `Edit Mask` の両方を統合トラッキングします（SAM 3.1 の設定が未変更なら重い SAM 再推論を自動スキップして手動追随のみ即実行、`Shift + クリック` で強制再実行）。
+- **トラック処理のリアルタイム進捗表示（`h3_edit_track_progress`）**：
+  - `🎬 Track` 実行中の各フェーズ・フレーム進捗をノード上部のステータス表記とプログレスバーへリアルタイム反映します（Queue 実行状態へ干渉しない専用イベントを使用）。
+- **フレーム単位の滑らかなプレビュー同期（`requestVideoFrameCallback`）**：
+  - 再生中のマスク更新を従来の `timeupdate`（約 4fps）から `requestVideoFrameCallback`（フォールバック：`requestAnimationFrame`）と全フレーム先行デコードへ移行し、パン移動中のマスクのカクつきを解消しました。
+- **完了後の ComfyUI ステータス残留を修正**：
+  - ゴースト実行リカバリ時に ComfyUI 上部の進捗バーが `Total: 0%` で再表示されて残る不具合を修正しました。
+
+---
+
 ## v0.1.9 の新機能
 
 ### `/history` からの下流ノード `executed` 自動復元 ＆ 進捗バー残留対策の強化
@@ -167,6 +183,11 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.0**
+  - 手動 `Edit Mask`（`Brush` / `Eraser`）の双方向カメラ移動追随機能（`Manual Track`・`/h3_edit/manual_track`）を追加（CLAHE ＋ Hanning 位相相関初期フロー付き LK ＋ RANSAC 部分アフィン／ホモグラフィ ＋ プレマルチプライド補間ワープ）。
+  - `🎬 Track` 実行中のリアルタイム進捗表記＆プログレスバー連動（専用イベント `h3_edit_track_progress`）、および手動編集後の SAM キャッシュ再利用を追加。
+  - プレビュー再生時のマスク同期を `requestVideoFrameCallback` ベース＋先行デコードへ刷新し、パン移動中のカクつきを解消。
+  - ゴースト実行リカバリ後に ComfyUI 上部の進捗バーが `Total: 0%` で残留する不具合を修正。
 - **v0.1.9**
   - 長時間実行時の `executed` 通知取りこぼしに対し、`/history` から未達の下流出力ノード（`jvX-Preview Video` / `jvX-Video Saver` / `Save Video` 等）へ自動で出力を補完復元する機能を追加。
   - `0 active` / `Total: 95%` 張り付き対策として、確定 `prompt_id` での進捗完全クリアおよび下流エンコード待ちリトライ延長（最大約 60 秒）を実装。
