@@ -379,6 +379,8 @@ function injectStylesOnce() {
             box-sizing: border-box;
         }
         .h3ed-btn:hover { background: #2b3950; }
+        .h3ed-btn.h3ed-play-btn { background: #4cc9f0; border-color: #4cc9f0; color: #0b0e14; font-weight: 700; }
+        .h3ed-btn.h3ed-play-btn:hover { background: #72d6f5; border-color: #72d6f5; color: #0b0e14; }
         .h3ed-btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .h3ed-io-btn {
             padding: 3px 7px;
@@ -679,8 +681,79 @@ function _replayMissingExecutedOutputs(pid, historyEntry) {
     return replayed;
 }
 
+function _getPiniaExecutionStore() {
+    if (typeof document === "undefined") return null;
+    try {
+        let root = document.querySelector("#vue-app");
+        if (!root?.__vue_app__) {
+            root = [...document.querySelectorAll("body > div")].find((el) => el.__vue_app__);
+        }
+        const pinia = root?.__vue_app__?.config?.globalProperties?.$pinia;
+        return pinia?._s?.get?.("execution") || null;
+    } catch {
+        return null;
+    }
+}
+
+function _isPiniaExecutionStuck(ex) {
+    if (!ex) return false;
+    try {
+        if (ex.isIdle === false) return true;
+        if (ex.activeJobId) return true;
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object" && Object.keys(ex.queuedJobs).length > 0) {
+            return true;
+        }
+    } catch {}
+    return false;
+}
+
+function _collectStalePiniaJobIds(ex) {
+    const ids = new Set();
+    if (!ex) return ids;
+    try {
+        if (ex.activeJobId) ids.add(String(ex.activeJobId));
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object") {
+            for (const k of Object.keys(ex.queuedJobs)) {
+                if (k) ids.add(String(k));
+            }
+        }
+    } catch {}
+    return ids;
+}
+
+function _clearStalePiniaExecutionStore(ex) {
+    if (!ex) return;
+    try {
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object") {
+            for (const k of Object.keys(ex.queuedJobs)) {
+                delete ex.queuedJobs[k];
+            }
+        }
+        if ("activeJobId" in ex) ex.activeJobId = null;
+        if ("executingNodeId" in ex) ex.executingNodeId = null;
+        if (Array.isArray(ex.executingNodeIds)) ex.executingNodeIds.length = 0;
+        if (Array.isArray(ex.runningJobIds)) ex.runningJobIds.length = 0;
+        if (ex.nodeProgressStates && typeof ex.nodeProgressStates === "object") {
+            for (const k of Object.keys(ex.nodeProgressStates)) {
+                delete ex.nodeProgressStates[k];
+            }
+        }
+        if (ex.nodeProgressStatesByJob && typeof ex.nodeProgressStatesByJob === "object") {
+            for (const k of Object.keys(ex.nodeProgressStatesByJob)) {
+                delete ex.nodeProgressStatesByJob[k];
+            }
+        }
+    } catch {
+        // Ignore read-only computed properties on Pinia store
+    }
+}
+
 async function _verifyAndClearGhostExecution() {
-    if (!_execRecovery.pendingFinish || _execRecovery.checking || _ioRegistry.size === 0) return;
+    if (_execRecovery.checking || _ioRegistry.size === 0) return;
+    const exBefore = _getPiniaExecutionStore();
+    const piniaStuck = _isPiniaExecutionStuck(exBefore);
+    if (!_execRecovery.pendingFinish && !piniaStuck) return;
+
     _execRecovery.checking = true;
     let shouldRetry = false;
     try {
@@ -689,13 +762,15 @@ async function _verifyAndClearGhostExecution() {
         const data = await resp.json();
         const running = Array.isArray(data?.queue_running) ? data.queue_running : [];
         const pending = Array.isArray(data?.queue_pending) ? data.queue_pending : [];
-        if (running.length === 0 && pending.length === 0 && _execRecovery.pendingFinish) {
-            const prefPid = _execRecovery.activePromptId || "";
+        if (running.length === 0 && pending.length === 0) {
+            const exNow = _getPiniaExecutionStore();
+            const staleIds = _collectStalePiniaJobIds(exNow);
+            const prefPid = _execRecovery.activePromptId || [...staleIds][0] || "";
             const { pid: resolvedPid, entry } = await _fetchCompletedHistoryEntry(prefPid);
             const pid = resolvedPid || prefPid || "";
 
             // If history entry for the active prompt is not yet flushed, wait briefly and retry a few times
-            if (prefPid && !entry && _execRecovery.retries < 4) {
+            if (_execRecovery.pendingFinish && prefPid && !entry && _execRecovery.retries < 4) {
                 _execRecovery.retries++;
                 shouldRetry = true;
                 return;
@@ -715,34 +790,45 @@ async function _verifyAndClearGhostExecution() {
                 }
             }
 
+            const allClearIds = new Set(staleIds);
+            if (pid) allClearIds.add(String(pid));
+            const needClear = Boolean(!alreadyRecovered || _isPiniaExecutionStuck(exNow) || app?.runningNodeId != null);
+            if (!needClear) return;
+
             _execRecovery.dispatching = true;
             try {
                 // 1. Replay any dropped downstream `executed` outputs (e.g. jvX-Preview Video / Video Saver / Save Video)
                 if (!alreadyRecovered && entry) {
                     _replayMissingExecutedOutputs(pid, entry);
                 }
-                // 2. Clear ComfyUI executionStore in exact native completion order (NO progress_state/progress
-                //    after executing(null), which previously re-opened the top bar at Total: 0%)
+                // 2. Dispatch native completion events for every stale jobId in executionStore
                 if (typeof app !== "undefined" && "runningNodeId" in app) {
                     try { app.runningNodeId = null; } catch {}
                 }
                 api?.dispatchEvent?.(new CustomEvent("executing", { detail: null }));
-                api?.dispatchEvent?.(
-                    new CustomEvent("execution_success", {
-                        detail: { prompt_id: pid, timestamp: Date.now() },
-                    })
-                );
+                for (const jid of allClearIds) {
+                    api?.dispatchEvent?.(
+                        new CustomEvent("execution_success", {
+                            detail: { prompt_id: jid, timestamp: Date.now() },
+                        })
+                    );
+                }
                 api?.dispatchEvent?.(
                     new CustomEvent("status", {
                         detail: { exec_info: { queue_remaining: 0 } },
                     })
                 );
+                // 3. If ComfyUI Frontend 1.61+ Pinia executionStore still retains stale queuedJobs / activeJobId
+                //    even after /queue confirmed 0 running & 0 pending, clear those stale entries directly.
+                if (_isPiniaExecutionStuck(exNow)) {
+                    _clearStalePiniaExecutionStore(exNow);
+                }
                 app.canvas?.setDirty?.(true, true);
                 app.graph?.setDirtyCanvas?.(true, true);
             } finally {
                 _execRecovery.dispatching = false;
             }
-        } else if (_execRecovery.pendingFinish && _execRecovery.retries < 40) {
+        } else if ((_execRecovery.pendingFinish || piniaStuck) && _execRecovery.retries < 40) {
             // Downstream node (e.g. jvX-Preview Video / Video Saver) is still encoding; re-check up to ~60s
             _execRecovery.retries++;
             shouldRetry = true;
@@ -751,14 +837,14 @@ async function _verifyAndClearGhostExecution() {
         // Ignore transient network errors
     } finally {
         _execRecovery.checking = false;
-        if (shouldRetry && _execRecovery.pendingFinish) {
+        if (shouldRetry) {
             _scheduleGhostExecutionCheck(1500, false);
         }
     }
 }
 
 function _scheduleGhostExecutionCheck(delayMs = 1200, resetRetries = true) {
-    if (!_execRecovery.pendingFinish || _ioRegistry.size === 0) return;
+    if (_ioRegistry.size === 0) return;
     if (resetRetries) _execRecovery.retries = 0;
     _cancelExecRecoveryTimer();
     _execRecovery.timerId = setTimeout(() => {
@@ -807,17 +893,8 @@ function _ensureExecRecoveryGuard() {
         if (_execRecovery.dispatching) return;
         const detail = ev?.detail;
         if (detail == null) {
-            // Do not blindly drop recovery if no `executed` outputs arrived or progress_state is stuck <100%
-            if (
-                _execRecovery.pendingFinish &&
-                (_execRecovery.receivedExecutedNodes.size === 0 || _execRecovery.lastProgressStateIncomplete)
-            ) {
-                _scheduleGhostExecutionCheck(800);
-            } else {
-                _execRecovery.pendingFinish = false;
-                _execRecovery.activePromptId = "";
-                _cancelExecRecoveryTimer();
-            }
+            // Always schedule a post-completion check in case Pinia executionStore retains stale activeJobId/queuedJobs
+            _scheduleGhostExecutionCheck(900);
         } else {
             _execRecovery.pendingFinish = true;
             _cancelExecRecoveryTimer();
@@ -828,16 +905,7 @@ function _ensureExecRecoveryGuard() {
         if (_execRecovery.dispatching) return;
         const pid = ev?.detail?.prompt_id;
         if (pid) _execRecovery.activePromptId = String(pid);
-        if (
-            _execRecovery.pendingFinish &&
-            (_execRecovery.receivedExecutedNodes.size === 0 || _execRecovery.lastProgressStateIncomplete)
-        ) {
-            _scheduleGhostExecutionCheck(600);
-        } else {
-            _execRecovery.pendingFinish = false;
-            _execRecovery.activePromptId = "";
-            _cancelExecRecoveryTimer();
-        }
+        _scheduleGhostExecutionCheck(800);
     });
 
     const markNativeAborted = () => {
@@ -2341,14 +2409,42 @@ function createH3EditUI(node) {
 
     // Playback Controls Bar (matches jvX-Video Loader / jvX-Preview Video / jvX-Audio Loader)
     const controlsBar = document.createElement("div");
-    controlsBar.style.cssText = "display:flex;align-items:center;gap:6px;";
+    controlsBar.style.cssText = "display:flex;align-items:center;gap:4px;";
+
+    const markInBtn = document.createElement("button");
+    markInBtn.type = "button";
+    markInBtn.className = "h3ed-btn";
+    markInBtn.textContent = "[IN";
+    markInBtn.title = "Set trim start (IN) to current frame";
+    markInBtn.style.cssText = "padding:2px 5px;color:#7dd3fc;border-color:#2e5a88;font-weight:700;text-align:center;flex-shrink:0;";
+
+    const stepBackBtn = document.createElement("button");
+    stepBackBtn.type = "button";
+    stepBackBtn.className = "h3ed-btn";
+    stepBackBtn.textContent = "◀|";
+    stepBackBtn.title = "Previous frame (-1f / Shift+Click: -5f)";
+    stepBackBtn.style.cssText = "min-width:24px;padding:2px 5px;text-align:center;flex-shrink:0;";
 
     const playBtn = document.createElement("button");
     playBtn.type = "button";
-    playBtn.className = "h3ed-btn";
+    playBtn.className = "h3ed-btn h3ed-play-btn";
     playBtn.textContent = "▶";
     playBtn.title = "Play / Pause within the trimmed range";
     playBtn.style.cssText = "min-width:26px;text-align:center;flex-shrink:0;";
+
+    const stepFwdBtn = document.createElement("button");
+    stepFwdBtn.type = "button";
+    stepFwdBtn.className = "h3ed-btn";
+    stepFwdBtn.textContent = "|▶";
+    stepFwdBtn.title = "Next frame (+1f / Shift+Click: +5f)";
+    stepFwdBtn.style.cssText = "min-width:24px;padding:2px 5px;text-align:center;flex-shrink:0;";
+
+    const markOutBtn = document.createElement("button");
+    markOutBtn.type = "button";
+    markOutBtn.className = "h3ed-btn";
+    markOutBtn.textContent = "OUT]";
+    markOutBtn.title = "Set trim end (OUT) to current frame";
+    markOutBtn.style.cssText = "padding:2px 5px;color:#7dd3fc;border-color:#2e5a88;font-weight:700;text-align:center;flex-shrink:0;";
 
     const seekSlider = document.createElement("input");
     seekSlider.type = "range";
@@ -2357,7 +2453,7 @@ function createH3EditUI(node) {
     seekSlider.step = "1";
     seekSlider.value = "0";
     seekSlider.title = "Seek video position";
-    seekSlider.style.cssText = "flex:1 1 auto;min-width:60px;height:14px;cursor:pointer;accent-color:#38bdf8;";
+    seekSlider.style.cssText = "flex:1 1 auto;min-width:50px;height:14px;cursor:pointer;accent-color:#38bdf8;";
 
     const muteBtn = document.createElement("button");
     muteBtn.type = "button";
@@ -2373,14 +2469,14 @@ function createH3EditUI(node) {
     volSlider.step = "1";
     volSlider.value = String(Math.round(state.volume * 100));
     volSlider.title = "Preview audio volume";
-    volSlider.style.cssText = "width:64px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
+    volSlider.style.cssText = "width:58px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
 
-    for (const el of [playBtn, seekSlider, muteBtn, volSlider]) {
+    for (const el of [markInBtn, stepBackBtn, playBtn, stepFwdBtn, markOutBtn, seekSlider, muteBtn, volSlider]) {
         el.addEventListener("pointerdown", (e) => e.stopPropagation());
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider);
+    controlsBar.append(markInBtn, stepBackBtn, playBtn, stepFwdBtn, markOutBtn, seekSlider, muteBtn, volSlider);
     trimSection.append(trimCtrlRow, trimArea, controlsBar);
 
     const stripVideo = document.createElement("video");
@@ -3098,8 +3194,10 @@ function createH3EditUI(node) {
             : (videoEl.currentTime || 0);
         const cur = dur > 0 ? clamp(rawCur, 0, dur) : 0;
         const frac = dur > 0 ? clamp(cur / dur, 0, 1) : 0;
+        const fpsDisp = Math.max(1, Number(state.trackFps || state.fps || 24) || 24);
+        const curFrameDisp = Math.round(cur * fpsDisp);
         playhead.style.left = `${frac * 100}%`;
-        curTimeEl.textContent = `${cur.toFixed(2)}s / ${dur.toFixed(2)}s`;
+        curTimeEl.textContent = `${cur.toFixed(2)}s / ${dur.toFixed(2)}s (#${curFrameDisp})`;
         if (!isSeekingSlider) {
             seekSlider.value = String(Math.round(frac * 1000));
         }
@@ -3267,6 +3365,53 @@ function createH3EditUI(node) {
         } else {
             videoEl.pause();
         }
+    };
+
+    function stepFrame(deltaFrames) {
+        if (!videoEl.src) return;
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (dur <= 0 || !Number.isFinite(dur)) return;
+        if (!videoEl.paused) {
+            videoEl.pause();
+        }
+        const fps = Math.max(1, Number(state.trackFps || state.fps || 24) || 24);
+        const maxF = Math.max(0, Math.round(dur * fps));
+        const curF = Math.round((videoEl.currentTime || 0) * fps);
+        const nextF = clamp(curF + deltaFrames, 0, maxF);
+        const nextT = nextF <= 0 ? 0 : clamp(nextF / fps + 1e-4, 0, dur);
+        videoEl.currentTime = nextT;
+        updatePlayhead(nextT);
+    }
+
+    stepBackBtn.onclick = (e) => {
+        e.stopPropagation();
+        stepFrame(e.shiftKey ? -5 : -1);
+    };
+    stepFwdBtn.onclick = (e) => {
+        e.stopPropagation();
+        stepFrame(e.shiftKey ? 5 : 1);
+    };
+    markInBtn.onclick = (e) => {
+        e.stopPropagation();
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (dur <= 0 || !Number.isFinite(dur)) return;
+        const fps = Math.max(1, Number(state.trackFps || state.fps || 24) || 24);
+        const minGap = Math.max(0.01, 1 / Math.max(1, Math.round(dur * fps)));
+        const frac = clamp((videoEl.currentTime || 0) / dur, 0, 1);
+        state.trimStart = clamp(frac, 0, Math.max(0, state.trimEnd - minGap));
+        updateTrimUI();
+        updatePlayhead();
+    };
+    markOutBtn.onclick = (e) => {
+        e.stopPropagation();
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (dur <= 0 || !Number.isFinite(dur)) return;
+        const fps = Math.max(1, Number(state.trackFps || state.fps || 24) || 24);
+        const minGap = Math.max(0.01, 1 / Math.max(1, Math.round(dur * fps)));
+        const frac = clamp((videoEl.currentTime || 0) / dur, 0, 1);
+        state.trimEnd = clamp(frac, Math.min(1, state.trimStart + minGap), 1);
+        updateTrimUI();
+        updatePlayhead();
     };
     seekSlider.addEventListener("input", () => {
         isSeekingSlider = true;

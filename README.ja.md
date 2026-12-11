@@ -183,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.1**
+  - タイムラインバーに 1 フレーム単位のコマ戻し（`◀|`）・コマ送り（`|▶`、`Shift+クリック` で ±5f）、現在フレームをトリム端へ吸着する `[IN` / `OUT]` ボタン、フレーム番号表示（`#番号`）、シアン色の再生ボタン（`▶`）を追加。
+  - 長時間実行後に ComfyUI Frontend 1.61+ の Pinia `execution` ストアへ完了済みジョブが残留するケースを `/queue` 裏取りで検出し、上部の `Total: 0%` バーと赤い `×` ボタンを確実にクリアするよう強化。
 - **v0.2.0**
   - 手動 `Edit Mask`（`Brush` / `Eraser`）の双方向カメラ移動追随機能（`Manual Track`・`/h3_edit/manual_track`）を追加（CLAHE ＋ Hanning 位相相関初期フロー付き LK ＋ RANSAC 部分アフィン／ホモグラフィ ＋ プレマルチプライド補間ワープ）。
   - `🎬 Track` 実行中のリアルタイム進捗表記＆プログレスバー連動（専用イベント `h3_edit_track_progress`）、および手動編集後の SAM キャッシュ再利用を追加。

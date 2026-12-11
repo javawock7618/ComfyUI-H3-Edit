@@ -184,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.1**
+  - Added 1-frame step back (`◀|`) / step forward (`|▶`) buttons (`Shift + Click` for ±5f), frame-accurate `[IN` / `OUT]` trim-snap buttons, frame-number readout (`#frame`), and highlighted cyan play button (`▶`) on the timeline bar.
+  - Added Pinia `execution` store stale-job detection and cleanup (after verifying `/queue` is empty) so ComfyUI's top progress bar (`Total: 0%`) and cancel button clear reliably after long runs.
 - **v0.2.0**
   - Added bidirectional camera-motion tracking for manual `Edit Mask` (`Brush` & `Eraser`) strokes (`Manual Track` toggle & `/h3_edit/manual_track` endpoint) with CLAHE + Hanning phase-correlation seeded LK optical flow + RANSAC partial-affine/homography and premultiplied alpha warping.
   - Added real-time tracking progress reporting (`h3_edit_track_progress`) on the node's top bar and progress bar, plus SAM cache reuse when re-tracking manual edits.
