@@ -183,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.2**
+  - Pass 2（Latent Upscale / Refine）でも `MiniMaxH3ReferenceToVideo` の参照コンディショニング（Pass 1 映像の `ref_video_0` および接続済み `ref_image_0`）を構築して引き継ぐよう修正し、Edit LoRA・`vfx_edit:` 分離と `shift_video <= 5.0` クランプを維持したままアップスケール時の顔立ち変化を解消。
+  - `Mask Apply` が `latent_mask` / `both`（または `latent_inpaint`）の際、Pass 2 の Latent にも時空間 `noise_mask` を適用するよう対応。
 - **v0.2.1**
   - タイムラインバーに 1 フレーム単位のコマ戻し（`◀|`）・コマ送り（`|▶`、`Shift+クリック` で ±5f）、現在フレームをトリム端へ吸着する `[IN` / `OUT]` ボタン、フレーム番号表示（`#番号`）、シアン色の再生ボタン（`▶`）を追加。
   - 長時間実行後に ComfyUI Frontend 1.61+ の Pinia `execution` ストアへ完了済みジョブが残留するケースを `/queue` 裏取りで検出し、上部の `Total: 0%` バーと赤い `×` ボタンを確実にクリアするよう強化。

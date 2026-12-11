@@ -1619,6 +1619,76 @@ def _build_h3_conditioning_and_latent(
     return pos, neg, av_latent
 
 
+def _build_h3_pass2_conditioning(
+    clip,
+    prompt_text: str,
+    positive_fallback,
+    negative_fallback,
+    vae_video,
+    vae_audio,
+    target_w: int,
+    target_h: int,
+    target_len: int,
+    p1_ref_video=None,
+    ref_image=None,
+):
+    """Constructs Pass 2 (Latent Upscale / Refine) conditioning via V3 MiniMaxH3ReferenceToVideo
+    so minimax_refs (ref_video_0 from Pass 1 + optional ref_image_0) are preserved during Pass 2.
+    Matches ComfyUI-H3-Context-Chain / Bridge / native MiniMax-H3 R2V Sampler Pass 2 behavior."""
+    _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+    pos = None
+    neg = negative_fallback
+    used_refs = []
+
+    if r2v_cls is not None:
+        param_names = _get_callable_param_names(r2v_cls)
+        r2v_kwargs = {
+            "clip": clip,
+            "prompt": str(prompt_text or ""),
+            "vae": vae_video,
+            "vae_video": vae_video,
+            "audio_vae": vae_audio,
+            "vae_audio": vae_audio,
+            "width": int(target_w),
+            "height": int(target_h),
+            "length": int(target_len),
+            "batch_size": 1,
+            "ref_image_size": "match",
+        }
+        if p1_ref_video is not None:
+            if not param_names or "ref_videos" in param_names:
+                r2v_kwargs["ref_videos"] = {"ref_video_0": p1_ref_video}
+            else:
+                r2v_kwargs["ref_video_0"] = p1_ref_video
+            used_refs.append("ref_video_0(Pass1)")
+        if ref_image is not None:
+            if not param_names or "ref_images" in param_names:
+                r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
+            else:
+                for rk in ("ref_image_0", "ref_image_1", "reference_image", "image"):
+                    if rk in param_names:
+                        r2v_kwargs[rk] = ref_image
+                        break
+            used_refs.append("ref_image_0")
+
+        try:
+            res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+            if len(res) >= 3:
+                pos, neg = res[0], res[1]
+            elif len(res) >= 1:
+                pos = res[0]
+        except Exception as e:
+            print(f"{LOG_PREFIX} Pass 2 MiniMaxH3ReferenceToVideo warning (falling back to text cond): {e}")
+
+    if pos is None:
+        pos = positive_fallback if positive_fallback is not None else _encode_prompt(clip, prompt_text)
+        used_refs = []
+    if neg is None:
+        neg = _encode_prompt(clip, "")
+
+    return pos, neg, used_refs
+
+
 def _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise=1.0):
     res = comfy_nodes.common_ksampler(
         model,
@@ -2391,10 +2461,20 @@ class ComfyUIH3Edit:
                 _release_cloned_patcher(work_model_cw, model)
                 work_model_cw = None
 
-            # 6. Pass 2 Latent Upscale (clean base model without Edit LoRA + auto shift_video clamp <= 5.0)
+            # 6. Pass 2 Latent Upscale (clean base model without Edit LoRA + MiniMaxH3ReferenceToVideo refs + auto shift_video clamp <= 5.0)
             need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
             if need_upscale and latent_upscale_model is not None:
                 _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
+                # Decode Pass 1 draft video BEFORE discarding Pass 1 latent so Pass 2 MiniMaxH3ReferenceToVideo
+                # can anchor identity/face/lighting via ref_video_0 (matches native MiniMax-H3 R2V Sampler).
+                p1_ref_video = None
+                if float(upscale_denoise) > 1e-4:
+                    try:
+                        p1_ref_video = _decode_video_latent(vae_video, video_latent)
+                    except Exception as e:
+                        print(f"{LOG_PREFIX} Pass 2 ref_video_0 decode warning: {e}")
+                        p1_ref_video = None
+
                 up_video_latent = _upscale_video_latent(
                     video_latent,
                     upscale_model=latent_upscale_model,
@@ -2403,11 +2483,18 @@ class ComfyUIH3Edit:
                     target_h=target_up_h,
                 )
                 if float(upscale_denoise) <= 1e-4:
+                    print(f"{LOG_PREFIX} Pass 2 refine bypassed (upscale_denoise={float(upscale_denoise):.2f}): using upscaled latent directly.")
                     video_latent = up_video_latent
                     up_video_latent = None
+                    p1_ref_video = None
                 else:
                     p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
                     up_video_latent = None
+
+                    p2_noise_mask_applied = False
+                    if has_any_mask and (mask_apply_mode in ("latent_mask", "both") or edit_mode == "latent_inpaint"):
+                        p2_latent_in = _apply_h3_av_noise_mask(p2_latent_in, proc_mask_gen)
+                        p2_noise_mask_applied = True
 
                     # Separate Pass 2 from Edit LoRA & vfx_edit: prefix; clamp shift_video <= 5.0 for low-denoise refine
                     p2_base = model
@@ -2433,14 +2520,29 @@ class ComfyUIH3Edit:
                             _release_cloned_patcher(p2_model_shifted, model)
                         p2_model_shifted = None
 
-                    if vfx_lora_applied or clean_prompt != final_prompt:
-                        pos_p2 = _encode_prompt(clip, clean_prompt)
-                        neg_p2 = _encode_prompt(clip, "")
-                        if vfx_lora_applied:
-                            print(f"{LOG_PREFIX} Pass 2 refine running on base model (Edit LoRA detached, clean prompt).")
-                    else:
-                        pos_p2 = positive_base
-                        neg_p2 = negative_base
+                    p2_pos_fallback = None if (vfx_lora_applied or clean_prompt != final_prompt) else positive_base
+                    p2_neg_fallback = None if (vfx_lora_applied or clean_prompt != final_prompt) else negative_base
+                    pos_p2, neg_p2, p2_refs = _build_h3_pass2_conditioning(
+                        clip=clip,
+                        prompt_text=clean_prompt,
+                        positive_fallback=p2_pos_fallback,
+                        negative_fallback=p2_neg_fallback,
+                        vae_video=vae_video,
+                        vae_audio=vae_audio,
+                        target_w=target_up_w,
+                        target_h=target_up_h,
+                        target_len=int(target_gen_len),
+                        p1_ref_video=p1_ref_video,
+                        ref_image=ref_image,
+                    )
+                    # Release Pass 1 decoded reference frames immediately after conditioning is built
+                    p1_ref_video = None
+                    print(
+                        f"{LOG_PREFIX} Pass 2 refine: base model "
+                        f"({'Edit LoRA detached' if vfx_lora_applied else 'no LoRA'}), "
+                        f"refs={p2_refs if p2_refs else 'none'}, "
+                        f"noise_mask={'ON' if p2_noise_mask_applied else 'OFF'}"
+                    )
 
                     sampled_p2 = _sample_latent(
                         p2_model,

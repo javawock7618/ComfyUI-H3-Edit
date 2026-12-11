@@ -184,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.2**
+  - Preserved `MiniMaxH3ReferenceToVideo` conditioning (`minimax_refs`: Pass 1 `ref_video_0` + optional `ref_image_0`) during Pass 2 Latent Upscale / Refine so facial identity remains consistent across upscaling, while keeping the clean base model (Edit LoRA & `vfx_edit:` detached) and `shift_video <= 5.0` clamp.
+  - Applied spatial-temporal `noise_mask` to Pass 2 latents when `Mask Apply` is `latent_mask` / `both` (or `latent_inpaint`).
 - **v0.2.1**
   - Added 1-frame step back (`◀|`) / step forward (`|▶`) buttons (`Shift + Click` for ±5f), frame-accurate `[IN` / `OUT]` trim-snap buttons, frame-number readout (`#frame`), and highlighted cyan play button (`▶`) on the timeline bar.
   - Added Pinia `execution` store stale-job detection and cleanup (after verifying `/queue` is empty) so ComfyUI's top progress bar (`Total: 0%`) and cancel button clear reliably after long runs.
