@@ -184,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.4**
+  - Converted `/h3_edit/sam3_track` and `/h3_edit/manual_track` to non-blocking async background jobs (`GET /h3_edit/track_job/{job_id}` polling via native `fetch`) so long-clip tracking (e.g. 200+ frames) never hits `api.fetchApi()` request timeouts (`Err: Fetch timeout`).
+  - Moved preview mask PNG encoding into the worker thread with fast `compress_level=1`, added `isTrackingNow` guard to `onTrackProgress`, and added timeout protection to `waitImageReady()` so the tracking progress bar always finishes cleanly at `100%`.
 - **v0.2.3**
   - Replaced the placeholder brightness-bias `Mask Grow` preview in `web/h3_edit.js` with true 2D morphological dilation/erosion (`applyFractionalMorph2D`) matching backend `F.max_pool2d` behavior.
   - Aligned preview mask pipeline order (`Grow -> Blur (sigma = blur * 0.5) -> Invert`) with `nodes.py` and increased static preview resolution up to `480px` for accurate boundary inspection.

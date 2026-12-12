@@ -50,6 +50,7 @@ _REFINE_MAX_SHIFT = 5.0
 _SAM3_MODEL_CACHE = {}
 _TRACK_CACHE = {}
 _MANUAL_TRACK_CACHE = {}
+_TRACK_JOBS = {}
 
 
 def _send_progress(node_id, stage, progress):
@@ -2727,6 +2728,26 @@ if PromptServer is not None and web is not None:
             traceback.print_exc()
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
+    @routes.get("/h3_edit/track_job/{job_id}")
+    async def h3_edit_track_job_status(request):
+        job_id = str(request.match_info.get("job_id", "") or "")
+        job = _TRACK_JOBS.get(job_id)
+        if job is None:
+            return web.json_response({"ok": False, "status": "not_found", "error": "Track job not found."}, status=404)
+        status = job.get("status", "running")
+        if status == "done":
+            _TRACK_JOBS.pop(job_id, None)
+            return web.json_response({"ok": True, "status": "done", "result": job.get("result")})
+        if status == "error":
+            _TRACK_JOBS.pop(job_id, None)
+            return web.json_response({"ok": False, "status": "error", "error": job.get("error", "Track job failed")})
+        return web.json_response({
+            "ok": True,
+            "status": "running",
+            "stage": job.get("stage", "Tracking..."),
+            "progress": float(job.get("progress", 0.0)),
+        })
+
     @routes.post("/h3_edit/sam3_track")
     async def h3_edit_sam3_track(request):
         try:
@@ -2740,15 +2761,22 @@ if PromptServer is not None and web is not None:
             node_id = body.get("node_id")
             p0 = _safe_float(body.get("prog_start", 0.0), default=0.0, lo=0.0, hi=1.0)
             p1 = _safe_float(body.get("prog_end", 1.0), default=1.0, lo=p0, hi=1.0)
-
-            def _emit(stage_txt: str, local_frac: float):
-                _send_track_progress(node_id, stage_txt, p0 + (p1 - p0) * max(0.0, min(1.0, local_frac)))
+            use_async = bool(body.get("async_job", False))
 
             video_path = _resolve_video_path(video_name)
             if not video_path:
                 return web.json_response({"ok": False, "error": f"Video not found: {video_name}"}, status=400)
             if not sam3_prompt:
                 return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
+
+            job_ref = [None]
+
+            def _emit(stage_txt: str, local_frac: float):
+                val = p0 + (p1 - p0) * max(0.0, min(1.0, local_frac))
+                if job_ref[0] is not None:
+                    job_ref[0]["stage"] = stage_txt
+                    job_ref[0]["progress"] = val
+                _send_track_progress(node_id, stage_txt, val)
 
             def _do_track():
                 _emit("SAM 3.1: Loading video...", 0.06)
@@ -2767,48 +2795,78 @@ if PromptServer is not None and web is not None:
                 )
                 _emit("SAM 3.1: Preparing masks...", 0.78)
                 m_u8 = [(m_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(m_t.shape[0])]
-                return v_fps, o_w, o_h, tot, s_idx, e_idx, m_u8
 
-            fps, orig_w, orig_h, total, start_idx, end_idx, masks_u8 = await asyncio.to_thread(_do_track)
-            track_id = uuid.uuid4().hex[:12]
+                preview_w = min(o_w, 480)
+                preview_h = max(16, int(round(o_h * (preview_w / float(max(1, o_w))))))
+                p_pngs = []
+                n_masks = max(1, len(m_u8))
+                enc_step = max(1, n_masks // 8)
+                for idx_m, m in enumerate(m_u8):
+                    pil = Image.fromarray(m, mode="L").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
+                    buf = io.BytesIO()
+                    pil.save(buf, format="PNG", compress_level=1)
+                    p_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+                    if (idx_m + 1) % enc_step == 0 or idx_m == n_masks - 1:
+                        _emit(f"SAM 3.1: Preview ({idx_m + 1}/{n_masks}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_masks)))
+                return v_fps, o_w, o_h, tot, s_idx, e_idx, m_u8, p_pngs
 
-            if len(_TRACK_CACHE) >= 4:
-                _TRACK_CACHE.pop(next(iter(_TRACK_CACHE)), None)
+            def _finalize_sam(res_tuple):
+                fps, orig_w, orig_h, total, start_idx, end_idx, masks_u8, preview_pngs = res_tuple
+                track_id = uuid.uuid4().hex[:12]
 
-            _TRACK_CACHE[track_id] = {
-                "video_path": video_path,
-                "start_idx": start_idx,
-                "end_idx": end_idx,
-                "total_frames": total,
-                "fps": fps,
-                "prompt": sam3_prompt,
-                "threshold": sam3_threshold,
-                "masks_u8": masks_u8,
-            }
+                if len(_TRACK_CACHE) >= 4:
+                    _TRACK_CACHE.pop(next(iter(_TRACK_CACHE)), None)
 
-            preview_w = min(orig_w, 480)
-            preview_h = max(16, int(round(orig_h * (preview_w / float(orig_w)))))
-            preview_pngs = []
-            n_masks = max(1, len(masks_u8))
-            enc_step = max(1, n_masks // 8)
-            for idx_m, m in enumerate(masks_u8):
-                pil = Image.fromarray(m, mode="L").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
-                buf = io.BytesIO()
-                pil.save(buf, format="PNG", optimize=True)
-                preview_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
-                if (idx_m + 1) % enc_step == 0 or idx_m == n_masks - 1:
-                    _emit(f"SAM 3.1: Preview ({idx_m + 1}/{n_masks}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_masks)))
+                _TRACK_CACHE[track_id] = {
+                    "video_path": video_path,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                    "total_frames": total,
+                    "fps": fps,
+                    "prompt": sam3_prompt,
+                    "threshold": sam3_threshold,
+                    "masks_u8": masks_u8,
+                }
 
-            return web.json_response({
-                "ok": True,
-                "track_id": track_id,
-                "start_idx": start_idx,
-                "end_idx": end_idx,
-                "total_frames": total,
-                "fps": fps,
-                "count": len(masks_u8),
-                "preview_masks": preview_pngs,
-            })
+                print(
+                    f"{LOG_PREFIX} /h3_edit/sam3_track OK: id={track_id}, "
+                    f"range=[{start_idx}:{end_idx}) ({len(masks_u8)}f)"
+                )
+                return {
+                    "ok": True,
+                    "track_id": track_id,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                    "total_frames": total,
+                    "fps": fps,
+                    "count": len(masks_u8),
+                    "preview_masks": preview_pngs,
+                }
+
+            if use_async:
+                job_id = uuid.uuid4().hex[:12]
+                while len(_TRACK_JOBS) >= 8:
+                    _TRACK_JOBS.pop(next(iter(_TRACK_JOBS)), None)
+                job_entry = {"status": "running", "stage": "SAM 3.1: Starting...", "progress": p0}
+                _TRACK_JOBS[job_id] = job_entry
+                job_ref[0] = job_entry
+
+                async def _bg_sam():
+                    try:
+                        res_t = await asyncio.to_thread(_do_track)
+                        job_entry["result"] = _finalize_sam(res_t)
+                        job_entry["progress"] = p1
+                        job_entry["status"] = "done"
+                    except Exception as exc:
+                        traceback.print_exc()
+                        job_entry["error"] = str(exc)
+                        job_entry["status"] = "error"
+
+                asyncio.create_task(_bg_sam())
+                return web.json_response({"ok": True, "async": True, "job_id": job_id})
+
+            res_t = await asyncio.to_thread(_do_track)
+            return web.json_response(_finalize_sam(res_t))
         except Exception as e:
             traceback.print_exc()
             return web.json_response({"ok": False, "error": str(e)}, status=500)
@@ -2826,9 +2884,7 @@ if PromptServer is not None and web is not None:
             node_id = body.get("node_id")
             p0 = _safe_float(body.get("prog_start", 0.0), default=0.0, lo=0.0, hi=1.0)
             p1 = _safe_float(body.get("prog_end", 1.0), default=1.0, lo=p0, hi=1.0)
-
-            def _emit(stage_txt: str, local_frac: float):
-                _send_track_progress(node_id, stage_txt, p0 + (p1 - p0) * max(0.0, min(1.0, local_frac)))
+            use_async = bool(body.get("async_job", False))
 
             video_path = _resolve_video_path(video_name)
             if not video_path:
@@ -2837,6 +2893,15 @@ if PromptServer is not None and web is not None:
                 return web.json_response({"ok": False, "error": "Manual mask is empty."}, status=400)
             if cv2 is None:
                 return web.json_response({"ok": False, "error": "OpenCV (cv2) is required for camera-motion manual mask tracking."}, status=500)
+
+            job_ref = [None]
+
+            def _emit(stage_txt: str, local_frac: float):
+                val = p0 + (p1 - p0) * max(0.0, min(1.0, local_frac))
+                if job_ref[0] is not None:
+                    job_ref[0]["stage"] = stage_txt
+                    job_ref[0]["progress"] = val
+                _send_track_progress(node_id, stage_txt, val)
 
             def _do_manual_track():
                 _emit("Edit Mask: Loading video...", 0.05)
@@ -2865,62 +2930,88 @@ if PromptServer is not None and web is not None:
                 )
                 val_u8 = [(val_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
                 alpha_u8 = [(alpha_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
-                return v_fps, o_w, o_h, tot, s_idx, e_idx, ref_rel, max_disp, val_u8, alpha_u8
 
-            fps, orig_w, orig_h, total, start_idx, end_idx, ref_rel, max_disp, val_u8, alpha_u8 = await asyncio.to_thread(_do_manual_track)
-            m_track_id = uuid.uuid4().hex[:12]
-            m_hash = hashlib.md5(manual_mask_png.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                preview_w = min(o_w, 480)
+                preview_h = max(16, int(round(o_h * (preview_w / float(max(1, o_w))))))
+                p_rgba_pngs = []
+                n_m = max(1, len(val_u8))
+                enc_step = max(1, n_m // 8)
+                for idx_m, (v_arr, a_arr) in enumerate(zip(val_u8, alpha_u8)):
+                    rgba = np.stack([v_arr, v_arr, v_arr, a_arr], axis=-1)
+                    pil = Image.fromarray(rgba, mode="RGBA").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
+                    buf = io.BytesIO()
+                    pil.save(buf, format="PNG", compress_level=1)
+                    p_rgba_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+                    if (idx_m + 1) % enc_step == 0 or idx_m == n_m - 1:
+                        _emit(f"Edit Mask: Preview ({idx_m + 1}/{n_m}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_m)))
+                return v_fps, o_w, o_h, tot, s_idx, e_idx, ref_rel, max_disp, val_u8, alpha_u8, p_rgba_pngs
 
-            if len(_MANUAL_TRACK_CACHE) >= 4:
-                _MANUAL_TRACK_CACHE.pop(next(iter(_MANUAL_TRACK_CACHE)), None)
+            def _finalize_manual(res_tuple):
+                fps, orig_w, orig_h, total, start_idx, end_idx, ref_rel, max_disp, val_u8, alpha_u8, preview_rgba_pngs = res_tuple
+                m_track_id = uuid.uuid4().hex[:12]
+                m_hash = hashlib.md5(manual_mask_png.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
-            _MANUAL_TRACK_CACHE[m_track_id] = {
-                "video_path": video_path,
-                "start_idx": start_idx,
-                "end_idx": end_idx,
-                "total_frames": total,
-                "fps": fps,
-                "ref_idx": ref_rel,
-                "mask_hash": m_hash,
-                "val_u8": val_u8,
-                "alpha_u8": alpha_u8,
-            }
+                if len(_MANUAL_TRACK_CACHE) >= 4:
+                    _MANUAL_TRACK_CACHE.pop(next(iter(_MANUAL_TRACK_CACHE)), None)
 
-            preview_w = min(orig_w, 480)
-            preview_h = max(16, int(round(orig_h * (preview_w / float(orig_w)))))
-            preview_rgba_pngs = []
-            n_m = max(1, len(val_u8))
-            enc_step = max(1, n_m // 8)
-            for idx_m, (v_arr, a_arr) in enumerate(zip(val_u8, alpha_u8)):
-                rgba = np.stack([v_arr, v_arr, v_arr, a_arr], axis=-1)
-                pil = Image.fromarray(rgba, mode="RGBA").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
-                buf = io.BytesIO()
-                pil.save(buf, format="PNG", optimize=True)
-                preview_rgba_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
-                if (idx_m + 1) % enc_step == 0 or idx_m == n_m - 1:
-                    _emit(f"Edit Mask: Preview ({idx_m + 1}/{n_m}f)...", 0.80 + 0.18 * ((idx_m + 1) / float(n_m)))
+                _MANUAL_TRACK_CACHE[m_track_id] = {
+                    "video_path": video_path,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                    "total_frames": total,
+                    "fps": fps,
+                    "ref_idx": ref_rel,
+                    "mask_hash": m_hash,
+                    "val_u8": val_u8,
+                    "alpha_u8": alpha_u8,
+                }
 
-            ref_v = val_u8[ref_rel] if 0 <= ref_rel < len(val_u8) else val_u8[0]
-            ref_a = alpha_u8[ref_rel] if 0 <= ref_rel < len(alpha_u8) else alpha_u8[0]
-            brush_px = int(((ref_a > 127) & (ref_v > 127)).sum())
-            eraser_px = int(((ref_a > 127) & (ref_v <= 127)).sum())
-            print(
-                f"{LOG_PREFIX} /h3_edit/manual_track OK: id={m_track_id}, "
-                f"range=[{start_idx}:{end_idx}) ({len(val_u8)}f), ref_rel=#{ref_rel}, "
-                f"brush_px={brush_px}, eraser_px={eraser_px}, max_disp={max_disp:.1f}px"
-            )
-            return web.json_response({
-                "ok": True,
-                "manual_track_id": m_track_id,
-                "start_idx": start_idx,
-                "end_idx": end_idx,
-                "total_frames": total,
-                "fps": fps,
-                "ref_idx": ref_rel,
-                "max_disp_px": round(float(max_disp), 1),
-                "count": len(val_u8),
-                "preview_masks": preview_rgba_pngs,
-            })
+                ref_v = val_u8[ref_rel] if 0 <= ref_rel < len(val_u8) else val_u8[0]
+                ref_a = alpha_u8[ref_rel] if 0 <= ref_rel < len(alpha_u8) else alpha_u8[0]
+                brush_px = int(((ref_a > 127) & (ref_v > 127)).sum())
+                eraser_px = int(((ref_a > 127) & (ref_v <= 127)).sum())
+                print(
+                    f"{LOG_PREFIX} /h3_edit/manual_track OK: id={m_track_id}, "
+                    f"range=[{start_idx}:{end_idx}) ({len(val_u8)}f), ref_rel=#{ref_rel}, "
+                    f"brush_px={brush_px}, eraser_px={eraser_px}, max_disp={max_disp:.1f}px"
+                )
+                return {
+                    "ok": True,
+                    "manual_track_id": m_track_id,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                    "total_frames": total,
+                    "fps": fps,
+                    "ref_idx": ref_rel,
+                    "max_disp_px": round(float(max_disp), 1),
+                    "count": len(val_u8),
+                    "preview_masks": preview_rgba_pngs,
+                }
+
+            if use_async:
+                job_id = uuid.uuid4().hex[:12]
+                while len(_TRACK_JOBS) >= 8:
+                    _TRACK_JOBS.pop(next(iter(_TRACK_JOBS)), None)
+                job_entry = {"status": "running", "stage": "Edit Mask: Starting...", "progress": p0}
+                _TRACK_JOBS[job_id] = job_entry
+                job_ref[0] = job_entry
+
+                async def _bg_manual():
+                    try:
+                        res_t = await asyncio.to_thread(_do_manual_track)
+                        job_entry["result"] = _finalize_manual(res_t)
+                        job_entry["progress"] = p1
+                        job_entry["status"] = "done"
+                    except Exception as exc:
+                        traceback.print_exc()
+                        job_entry["error"] = str(exc)
+                        job_entry["status"] = "error"
+
+                asyncio.create_task(_bg_manual())
+                return web.json_response({"ok": True, "async": True, "job_id": job_id})
+
+            res_t = await asyncio.to_thread(_do_manual_track)
+            return web.json_response(_finalize_manual(res_t))
         except Exception as e:
             traceback.print_exc()
             return web.json_response({"ok": False, "error": str(e)}, status=500)

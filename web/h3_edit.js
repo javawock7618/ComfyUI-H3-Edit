@@ -2104,21 +2104,30 @@ function createH3EditUI(node) {
         });
     }
 
-    async function waitImageReady(im) {
+    async function waitImageReady(im, timeoutMs = 2500) {
         if (!im) return;
-        if (im.complete && im.naturalWidth > 0) return;
+        if (im.complete) return;
         if (typeof im.decode === "function") {
             try {
-                await im.decode();
+                await Promise.race([
+                    im.decode(),
+                    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+                ]);
                 return;
             } catch {}
         }
+        if (im.complete) return;
         await new Promise((resolve) => {
+            let settled = false;
             const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(tid);
                 im.removeEventListener("load", done);
                 im.removeEventListener("error", done);
                 resolve();
             };
+            const tid = setTimeout(done, timeoutMs);
             im.addEventListener("load", done);
             im.addEventListener("error", done);
         });
@@ -3613,7 +3622,7 @@ function createH3EditUI(node) {
         previewMaskBtn.disabled = true;
         samStatus.textContent = "SAM 3.1 preview...";
         try {
-            const resp = await api.fetchApi("/h3_edit/sam3_preview", {
+            const resp = await fetch(api.apiURL("/h3_edit/sam3_preview"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -3671,6 +3680,42 @@ function createH3EditUI(node) {
         progFill.style.width = `${pct}%`;
         progFill.style.background = col === "#f87171" ? "#f87171" : (pct >= 100 ? "#10b981" : "#38bdf8");
         progPct.textContent = `${pct}%`;
+    }
+
+    async function runAsyncTrackJob(endpoint, payload, label = "Track") {
+        const resp = await fetch(api.apiURL(endpoint), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...payload, async_job: true }),
+        });
+        if (resp.status === 404) {
+            throw new Error(`Server missing ${endpoint} (update nodes.py & restart ComfyUI)`);
+        }
+        const initData = await resp.json();
+        if (!resp.ok || !initData.ok) {
+            throw new Error(initData.error || `${label} failed (${resp.status})`);
+        }
+        if (!initData.async || !initData.job_id) {
+            return initData;
+        }
+        const jobUrl = api.apiURL(`/h3_edit/track_job/${encodeURIComponent(initData.job_id)}`);
+        while (true) {
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            const pollResp = await fetch(jobUrl, { cache: "no-store" });
+            const pollData = await pollResp.json();
+            if (pollData.status === "done" && pollData.result) {
+                return pollData.result;
+            }
+            if (pollData.status === "error" || !pollResp.ok || pollData.ok === false) {
+                throw new Error(pollData.error || `${label} failed (${pollResp.status})`);
+            }
+            if (isTrackingNow && typeof pollData.progress === "number") {
+                updateTrackProgressUI(
+                    String(pollData.stage || statusText.textContent || "Tracking..."),
+                    Math.max(trackCurProgress, pollData.progress)
+                );
+            }
+        }
     }
 
     trackMaskBtn.onclick = async (e) => {
@@ -3735,28 +3780,22 @@ function createH3EditUI(node) {
                     }
                 }, 450);
 
-                let resp, data;
+                let data;
                 try {
-                    resp = await api.fetchApi("/h3_edit/sam3_track", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            video_name: state.videoName,
-                            trim_start: state.trimStart,
-                            trim_end: state.trimEnd,
-                            sam3_checkpoint: samCkpt,
-                            sam3_prompt: promptStr,
-                            sam3_threshold: samThr,
-                            node_id: node.id,
-                            prog_start: samStart,
-                            prog_end: samEnd,
-                        }),
-                    });
-                    data = await resp.json();
+                    data = await runAsyncTrackJob("/h3_edit/sam3_track", {
+                        video_name: state.videoName,
+                        trim_start: state.trimStart,
+                        trim_end: state.trimEnd,
+                        sam3_checkpoint: samCkpt,
+                        sam3_prompt: promptStr,
+                        sam3_threshold: samThr,
+                        node_id: node.id,
+                        prog_start: samStart,
+                        prog_end: samEnd,
+                    }, "SAM track");
                 } finally {
                     stopSamCreepTimer();
                 }
-                if (!resp.ok || !data.ok) throw new Error(data.error || `SAM track failed (${resp.status})`);
 
                 state.trackId = data.track_id;
                 state.trackStartIdx = data.start_idx;
@@ -3778,25 +3817,16 @@ function createH3EditUI(node) {
             if (canTrackManual) {
                 updateTrackProgressUI("Edit Mask: Tracking camera...", manStart);
                 const refTime = state.manualMaskRefTime >= 0 ? state.manualMaskRefTime : (Number(videoEl.currentTime) || 0);
-                const respM = await api.fetchApi("/h3_edit/manual_track", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        video_name: state.videoName,
-                        trim_start: state.trimStart,
-                        trim_end: state.trimEnd,
-                        manual_mask_png: state.manualMaskPng,
-                        ref_time_sec: refTime,
-                        node_id: node.id,
-                        prog_start: manStart,
-                        prog_end: manEnd,
-                    }),
-                });
-                if (respM.status === 404) {
-                    throw new Error("Server missing /h3_edit/manual_track (update nodes.py & restart ComfyUI)");
-                }
-                const dataM = await respM.json();
-                if (!respM.ok || !dataM.ok) throw new Error(dataM.error || `Manual track failed (${respM.status})`);
+                const dataM = await runAsyncTrackJob("/h3_edit/manual_track", {
+                    video_name: state.videoName,
+                    trim_start: state.trimStart,
+                    trim_end: state.trimEnd,
+                    manual_mask_png: state.manualMaskPng,
+                    ref_time_sec: refTime,
+                    node_id: node.id,
+                    prog_start: manStart,
+                    prog_end: manEnd,
+                }, "Manual track");
 
                 state.manualTrackId = dataM.manual_track_id;
                 state.manualTrackStartIdx = dataM.start_idx;
@@ -3937,7 +3967,7 @@ function createH3EditUI(node) {
         }
     };
     const onTrackProgress = (ev) => {
-        if (!isLiveGraphNode(node)) return;
+        if (!isLiveGraphNode(node) || !isTrackingNow) return;
         const d = ev?.detail || {};
         if (!matchesThisNodeId(d.node_id)) return;
         const p = clamp(Number(d.progress) || 0, 0, 1);

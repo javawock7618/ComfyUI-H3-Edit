@@ -183,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.4**
+  - `/h3_edit/sam3_track` および `/h3_edit/manual_track` を非同期バックグラウンドジョブ方式（`GET /h3_edit/track_job/{job_id}` のネイティブ `fetch` ポーリング）へ変更し、200 フレーム以上の長尺動画でも `Err: Fetch timeout` が発生しないよう改善。
+  - プレビュー用マスク PNG 生成をワーカースレッド内へ移動して `compress_level=1` で高速化し、`onTrackProgress` の完了後上書きガードおよび `waitImageReady()` タイムアウト保護を追加して進捗バーが確実に `100%` 完了するよう修正。
 - **v0.2.3**
   - `web/h3_edit.js` の `Mask Grow` プレビューを従来の輝度加算による擬似表示から、バックエンド（`F.max_pool2d`）と同一挙動の 2D モルフォロジー膨張／収縮（`applyFractionalMorph2D`）へ置き換え。
   - プレビュー時のマスク処理順（`Grow → Blur (sigma = blur × 0.5) → Invert`）を `nodes.py` と完全統一し、静止時プレビュー解像度を最大 `480px` へ引き上げて境界変化を正確に確認できるように改善。
