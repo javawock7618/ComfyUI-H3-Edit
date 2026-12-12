@@ -184,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.5**
+  - Accelerated backend `Mask Grow` / `Mask Blur` post-processing (`_postprocess_mask_tensor`) using OpenCV `cv2.dilate`/`cv2.erode` (`BORDER_REPLICATE`, bit-exact with `F.max_pool2d` and 40–200× faster on 200f 1080p clips) with separable 1D `F.max_pool2d` fallback.
+  - Added `19%` mask post-processing progress updates and `SAM 3.1 track cache hit` console logging to prevent perceived stalls at `14%` during long-clip queue execution.
 - **v0.2.4**
   - Converted `/h3_edit/sam3_track` and `/h3_edit/manual_track` to non-blocking async background jobs (`GET /h3_edit/track_job/{job_id}` polling via native `fetch`) so long-clip tracking (e.g. 200+ frames) never hits `api.fetchApi()` request timeouts (`Err: Fetch timeout`).
   - Moved preview mask PNG encoding into the worker thread with fast `compress_level=1`, added `isTrackingNow` guard to `onTrackProgress`, and added timeout protection to `waitImageReady()` so the tracking progress bar always finishes cleanly at `100%`.

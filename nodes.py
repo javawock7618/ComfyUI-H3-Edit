@@ -306,26 +306,44 @@ def _resize_masks(masks: torch.Tensor, target_w: int, target_h: int) -> torch.Te
 
 def _postprocess_mask_tensor(masks: torch.Tensor, grow: int = 0, blur: float = 0.0, invert: bool = False) -> torch.Tensor:
     out = masks.detach().float().clamp(0.0, 1.0)
-    if grow != 0:
-        r = abs(int(grow))
-        k = r * 2 + 1
-        x = out.unsqueeze(1)
-        if grow > 0:
-            x = F.max_pool2d(x, kernel_size=k, stride=1, padding=r)
-        else:
-            x = -F.max_pool2d(-x, kernel_size=k, stride=1, padding=r)
-        out = x.squeeze(1)
+    orig_dev = out.device
+    orig_dtype = out.dtype
+    do_grow = int(grow) != 0
+    do_blur = bool(blur and float(blur) > 0.05)
 
-    if blur and blur > 0.05:
-        if cv2 is not None:
-            ksize = max(3, (int(round(blur)) * 2 + 1) | 1)
-            np_m = out.cpu().numpy()
-            blurred = [cv2.GaussianBlur(np_m[i], (ksize, ksize), sigmaX=float(blur) * 0.5) for i in range(np_m.shape[0])]
-            out = torch.from_numpy(np.stack(blurred, axis=0)).to(out.device, dtype=out.dtype)
-        else:
-            r = max(1, int(round(blur)))
+    if cv2 is not None and (do_grow or do_blur):
+        np_m = out.cpu().numpy()
+        if do_grow:
+            r = abs(int(grow))
             k = r * 2 + 1
-            out = F.avg_pool2d(out.unsqueeze(1), kernel_size=k, stride=1, padding=r).squeeze(1)
+            kern = np.ones((k, k), dtype=np.uint8)
+            morph_fn = cv2.dilate if int(grow) > 0 else cv2.erode
+            np_m = np.stack([morph_fn(np_m[i], kern, borderType=cv2.BORDER_REPLICATE) for i in range(np_m.shape[0])], axis=0)
+        if do_blur:
+            ksize = max(3, (int(round(float(blur))) * 2 + 1) | 1)
+            sig = float(blur) * 0.5
+            np_m = np.stack([cv2.GaussianBlur(np_m[i], (ksize, ksize), sigmaX=sig) for i in range(np_m.shape[0])], axis=0)
+        out = torch.from_numpy(np_m).to(device=orig_dev, dtype=orig_dtype)
+    else:
+        if do_grow:
+            r = abs(int(grow))
+            k = r * 2 + 1
+            x = out.unsqueeze(1)
+            if int(grow) > 0:
+                x = F.max_pool2d(x, kernel_size=(1, k), stride=1, padding=(0, r))
+                x = F.max_pool2d(x, kernel_size=(k, 1), stride=1, padding=(r, 0))
+            else:
+                x = -F.max_pool2d(-x, kernel_size=(1, k), stride=1, padding=(0, r))
+                x = -F.max_pool2d(-x, kernel_size=(k, 1), stride=1, padding=(r, 0))
+            out = x.squeeze(1)
+
+        if do_blur:
+            r = max(1, int(round(float(blur))))
+            k = r * 2 + 1
+            x = out.unsqueeze(1)
+            x = F.avg_pool2d(x, kernel_size=(1, k), stride=1, padding=(0, r))
+            x = F.avg_pool2d(x, kernel_size=(k, 1), stride=1, padding=(r, 0))
+            out = x.squeeze(1)
 
     if invert:
         out = 1.0 - out
@@ -2217,7 +2235,9 @@ class ComfyUIH3Edit:
             ):
                 raw_mask_seg = torch.from_numpy(np.stack(cached["masks_u8"], axis=0).astype(np.float32) / 255.0)
                 has_sam_mask = True
+                print(f"{LOG_PREFIX} SAM 3.1 track cache hit: id={track_id}, {seg_len}f")
             elif prompt_clean:
+                _send_progress(unique_id, f"SAM 3.1 tracking ({seg_len}f)...", 0.15)
                 raw_mask_seg = _run_native_sam3_track(
                     seg_orig,
                     sam3_prompt=prompt_clean,
@@ -2280,6 +2300,7 @@ class ComfyUIH3Edit:
 
             has_any_mask = has_sam_mask or has_manual_mask
             if has_any_mask:
+                _send_progress(unique_id, f"Post-processing mask ({seg_len}f)...", 0.19)
                 proc_mask_seg = _postprocess_mask_tensor(
                     raw_mask_seg,
                     grow=int(mask_grow),

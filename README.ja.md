@@ -183,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.5**
+  - バックエンドのマスク後処理（`_postprocess_mask_tensor`）を OpenCV `cv2.dilate`/`cv2.erode`（`BORDER_REPLICATE`、`F.max_pool2d` と完全一致・200f 1080p で約 40〜200 倍高速化、OpenCV 非導入時は 1D 分離 `F.max_pool2d` へフォールバック）へ置換。
+  - `19%` マスク後処理の進捗更新および `SAM 3.1 track cache hit` ログを追加し、長尺クリップのキュー実行時に `14%` で停止して見える問題を解消。
 - **v0.2.4**
   - `/h3_edit/sam3_track` および `/h3_edit/manual_track` を非同期バックグラウンドジョブ方式（`GET /h3_edit/track_job/{job_id}` のネイティブ `fetch` ポーリング）へ変更し、200 フレーム以上の長尺動画でも `Err: Fetch timeout` が発生しないよう改善。
   - プレビュー用マスク PNG 生成をワーカースレッド内へ移動して `compress_level=1` で高速化し、`onTrackProgress` の完了後上書きガードおよび `waitImageReady()` タイムアウト保護を追加して進捗バーが確実に `100%` 完了するよう修正。
