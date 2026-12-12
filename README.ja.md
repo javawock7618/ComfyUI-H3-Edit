@@ -183,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.3**
+  - `web/h3_edit.js` の `Mask Grow` プレビューを従来の輝度加算による擬似表示から、バックエンド（`F.max_pool2d`）と同一挙動の 2D モルフォロジー膨張／収縮（`applyFractionalMorph2D`）へ置き換え。
+  - プレビュー時のマスク処理順（`Grow → Blur (sigma = blur × 0.5) → Invert`）を `nodes.py` と完全統一し、静止時プレビュー解像度を最大 `480px` へ引き上げて境界変化を正確に確認できるように改善。
 - **v0.2.2**
   - Pass 2（Latent Upscale / Refine）でも `MiniMaxH3ReferenceToVideo` の参照コンディショニング（Pass 1 映像の `ref_video_0` および接続済み `ref_image_0`）を構築して引き継ぐよう修正し、Edit LoRA・`vfx_edit:` 分離と `shift_video <= 5.0` クランプを維持したままアップスケール時の顔立ち変化を解消。
   - `Mask Apply` が `latent_mask` / `both`（または `latent_inpaint`）の際、Pass 2 の Latent にも時空間 `noise_mask` を適用するよう対応。

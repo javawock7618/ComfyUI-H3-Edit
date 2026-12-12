@@ -184,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.3**
+  - Replaced the placeholder brightness-bias `Mask Grow` preview in `web/h3_edit.js` with true 2D morphological dilation/erosion (`applyFractionalMorph2D`) matching backend `F.max_pool2d` behavior.
+  - Aligned preview mask pipeline order (`Grow -> Blur (sigma = blur * 0.5) -> Invert`) with `nodes.py` and increased static preview resolution up to `480px` for accurate boundary inspection.
 - **v0.2.2**
   - Preserved `MiniMaxH3ReferenceToVideo` conditioning (`minimax_refs`: Pass 1 `ref_video_0` + optional `ref_image_0`) during Pass 2 Latent Upscale / Refine so facial identity remains consistent across upscaling, while keeping the clean base model (Edit LoRA & `vfx_edit:` detached) and `shift_video <= 5.0` clamp.
   - Applied spatial-temporal `noise_mask` to Pass 2 latents when `Mask Apply` is `latent_mask` / `both` (or `latent_inpaint`).

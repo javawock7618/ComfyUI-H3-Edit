@@ -487,6 +487,79 @@ function injectStylesOnce() {
     document.head.appendChild(st);
 }
 
+function _morph1DDeque(src, length, stride, offset, r, isDilate, dst, dstStride, dstOffset, dqIdx, dqVal) {
+    let head = 0;
+    let tail = 0;
+    const initEnd = Math.min(length - 1, r);
+    for (let i = 0; i <= initEnd; i++) {
+        const v = src[offset + i * stride];
+        if (isDilate) {
+            while (tail > head && dqVal[tail - 1] <= v) tail--;
+        } else {
+            while (tail > head && dqVal[tail - 1] >= v) tail--;
+        }
+        dqIdx[tail] = i;
+        dqVal[tail] = v;
+        tail++;
+    }
+    for (let x = 0; x < length; x++) {
+        if (x > 0) {
+            const addI = x + r;
+            if (addI < length) {
+                const v = src[offset + addI * stride];
+                if (isDilate) {
+                    while (tail > head && dqVal[tail - 1] <= v) tail--;
+                } else {
+                    while (tail > head && dqVal[tail - 1] >= v) tail--;
+                }
+                dqIdx[tail] = addI;
+                dqVal[tail] = v;
+                tail++;
+            }
+            const minI = x - r;
+            while (tail > head && dqIdx[head] < minI) head++;
+        }
+        dst[dstOffset + x * dstStride] = dqVal[head];
+    }
+}
+
+function _morphGray2D(src, w, h, r, isDilate) {
+    if (r <= 0) return src;
+    const n = w * h;
+    const tmp = new Uint8Array(n);
+    const out = new Uint8Array(n);
+    const maxLen = Math.max(w, h);
+    const dqIdx = new Int32Array(maxLen);
+    const dqVal = new Uint8Array(maxLen);
+    for (let y = 0; y < h; y++) {
+        const off = y * w;
+        _morph1DDeque(src, w, 1, off, r, isDilate, tmp, 1, off, dqIdx, dqVal);
+    }
+    for (let x = 0; x < w; x++) {
+        _morph1DDeque(tmp, h, w, x, r, isDilate, out, w, x, dqIdx, dqVal);
+    }
+    return out;
+}
+
+function applyFractionalMorph2D(src, w, h, signedRadius) {
+    const absR = Math.abs(signedRadius);
+    if (absR <= 0.01) return src;
+    const isDilate = signedRadius > 0;
+    const r0 = Math.floor(absR);
+    const r1 = Math.ceil(absR);
+    const frac = absR - r0;
+    const m0 = r0 > 0 ? _morphGray2D(src, w, h, r0, isDilate) : src;
+    if (frac <= 0.01 || r0 === r1) return m0;
+    const m1 = _morphGray2D(src, w, h, r1, isDilate);
+    const n = w * h;
+    const out = new Uint8Array(n);
+    const invF = 1.0 - frac;
+    for (let i = 0; i < n; i++) {
+        out[i] = Math.round(m0[i] * invF + m1[i] * frac);
+    }
+    return out;
+}
+
 function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
@@ -2147,7 +2220,7 @@ function createH3EditUI(node) {
             const blurVal = fastPreview ? 0 : (Number(getWidget("mask_blur")?.value ?? 0) || 0);
             const invertVal = Boolean(getWidget("mask_invert")?.value);
             const isPlayingNow = Boolean(!videoEl.paused && !videoEl.ended && !state.paintMode);
-            const maxW = fastPreview ? 180 : (isPlayingNow ? 240 : 300);
+            const maxW = fastPreview ? 180 : (isPlayingNow ? 240 : 480);
             const samIdxKey = hasSam ? (trackMaskImgs.indexOf(mImg)) : -2;
             const manIdxKey = hasTrackedManual ? (manualTrackImgs.indexOf(mManualImg)) : -2;
             const renderSig = `${state.trackId}|${samIdxKey}|${state.manualTrackId}|${manIdxKey}|${useStaticPaint ? 1 : 0}|${growVal}|${blurVal}|${invertVal ? 1 : 0}|${opacity.toFixed(2)}|${maxW}`;
@@ -2159,8 +2232,8 @@ function createH3EditUI(node) {
                 (rebuildMask && renderSig !== lastMaskRenderSig)
             );
             if (needTintRebuild) {
-                const w = Math.min(maxW, drawW);
-                const h = Math.max(16, Math.round(drawH * (w / drawW)));
+                const w = Math.min(maxW, Math.max(drawW, isPlayingNow ? drawW : Math.min(maxW, vw)));
+                const h = Math.max(16, Math.round(drawH * (w / Math.max(1, drawW))));
                 if (maskWorkCanvas.width !== w || maskWorkCanvas.height !== h) {
                     maskWorkCanvas.width = w;
                     maskWorkCanvas.height = h;
@@ -2180,16 +2253,41 @@ function createH3EditUI(node) {
                     wctx.drawImage(paintCanvas, 0, 0, w, h);
                 }
 
+                // Match nodes.py exact pipeline order:
+                // 1) Morphological Grow/Shrink (true spatial dilation/erosion) -> 2) Gaussian Blur -> 3) Invert
+                const pxScale = w / Math.max(1, vw);
+                const scaledGrow = growVal * pxScale;
+                if (Math.abs(scaledGrow) > 0.01) {
+                    const rawImg = wctx.getImageData(0, 0, w, h);
+                    const rd = rawImg.data;
+                    const nPx = w * h;
+                    const graySrc = new Uint8Array(nPx);
+                    for (let p = 0; p < nPx; p++) {
+                        graySrc[p] = rd[p * 4];
+                    }
+                    const morphed = applyFractionalMorph2D(graySrc, w, h, scaledGrow);
+                    for (let p = 0; p < nPx; p++) {
+                        const mv = morphed[p];
+                        const j = p * 4;
+                        rd[j] = mv;
+                        rd[j + 1] = mv;
+                        rd[j + 2] = mv;
+                        rd[j + 3] = 255;
+                    }
+                    wctx.putImageData(rawImg, 0, 0);
+                }
+
                 let srcCtx = wctx;
-                const scaledBlur = Math.max(0, blurVal * (w / Math.max(1, vw)));
-                if (scaledBlur > 0.2) {
+                // OpenCV GaussianBlur in nodes.py uses sigmaX = blur * 0.5
+                const scaledBlur = Math.max(0, blurVal * 0.5 * pxScale);
+                if (scaledBlur > 0.15) {
                     if (maskBlurCanvas.width !== w || maskBlurCanvas.height !== h) {
                         maskBlurCanvas.width = w;
                         maskBlurCanvas.height = h;
                     }
                     const bctx = maskBlurCanvas.getContext("2d", { willReadFrequently: true });
                     bctx.clearRect(0, 0, w, h);
-                    bctx.filter = `blur(${scaledBlur.toFixed(1)}px)`;
+                    bctx.filter = `blur(${scaledBlur.toFixed(2)}px)`;
                     bctx.drawImage(maskWorkCanvas, 0, 0, w, h);
                     bctx.filter = "none";
                     srcCtx = bctx;
@@ -2197,9 +2295,8 @@ function createH3EditUI(node) {
 
                 const imgData = srcCtx.getImageData(0, 0, w, h);
                 const d = imgData.data;
-                const growBias = clamp(growVal * 3.5, -180, 180);
                 for (let i = 0; i < d.length; i += 4) {
-                    let v = clamp(d[i] + growBias, 0, 255);
+                    let v = d[i];
                     if (invertVal) v = 255 - v;
                     d[i] = 244;
                     d[i + 1] = 63;
