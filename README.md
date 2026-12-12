@@ -184,6 +184,8 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.6**
+  - Improved timeline trim readout in `web/h3_edit.js` to display the trimmed duration first (`Trim: 6.57s (1.01s–7.58s, 158f)`), only showing `→snapped` when `Snap 17k+5` is ON and actually adds padding, and immediately updating when toggling `Snap 17k+5`.
 - **v0.2.5**
   - Accelerated backend `Mask Grow` / `Mask Blur` post-processing (`_postprocess_mask_tensor`) using OpenCV `cv2.dilate`/`cv2.erode` (`BORDER_REPLICATE`, bit-exact with `F.max_pool2d` and 40–200× faster on 200f 1080p clips) with separable 1D `F.max_pool2d` fallback.
   - Added `19%` mask post-processing progress updates and `SAM 3.1 track cache hit` console logging to prevent perceived stalls at `14%` during long-clip queue execution.

@@ -183,6 +183,8 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.6**
+  - `web/h3_edit.js` のタイムライントリム表記を、トリム区間の秒数が先頭で一目で分かる形式（`Trim: 6.57s (1.01s–7.58s, 158f)`）へ改善。`Snap 17k+5` が ON かつ実際にパディングが増えるときのみ `→スナップ後フレーム数` を表示し、チェックボックス切替にも即時連動。
 - **v0.2.5**
   - バックエンドのマスク後処理（`_postprocess_mask_tensor`）を OpenCV `cv2.dilate`/`cv2.erode`（`BORDER_REPLICATE`、`F.max_pool2d` と完全一致・200f 1080p で約 40〜200 倍高速化、OpenCV 非導入時は 1D 分離 `F.max_pool2d` へフォールバック）へ置換。
   - `19%` マスク後処理の進捗更新および `SAM 3.1 track cache hit` ログを追加し、長尺クリップのキュー実行時に `14%` で停止して見える問題を解消。

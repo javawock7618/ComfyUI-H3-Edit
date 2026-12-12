@@ -2455,8 +2455,8 @@ function createH3EditUI(node) {
     curTimeEl.textContent = "0.00s / 0.00s";
     const rangeInfoEl = document.createElement("span");
     rangeInfoEl.style.cssText = "font-size:10px;color:#93c5fd;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-    rangeInfoEl.title = "Trimmed range start/end time and frame count (→ snapped H3 17k+5 frame grid)";
-    rangeInfoEl.textContent = "Trim: 0.00s–0.00s (0f)";
+    rangeInfoEl.title = "Trimmed duration (start–end, frame count; shows →17k+5 when padding is added)";
+    rangeInfoEl.textContent = "Trim: 0.00s (0.00s–0.00s, 0f)";
     playCtrlLeft.append(curTimeEl, rangeInfoEl);
 
     const trimCtrlRight = document.createElement("div");
@@ -3114,7 +3114,7 @@ function createH3EditUI(node) {
 
     const selAudio = makeSelect(getWidget("audio_mode"), ["keep_original", "generated_h3", "mute"], tipAudio);
     const selScope = makeSelect(getWidget("output_scope"), ["splice_full_video", "edited_segment_only"], tipScope);
-    const chkSnap = makeCheckbox(getWidget("snap_17k5"), null, tipSnap);
+    const chkSnap = makeCheckbox(getWidget("snap_17k5"), () => updateTrimUI(), tipSnap);
 
     const rUpSteps = makeRow("Up Steps", numUpSteps.box, tipUpSteps);
     const rUpDen = makeRow("Up Denoise", numUpDen.box, tipUpDen);
@@ -3262,9 +3262,12 @@ function createH3EditUI(node) {
         const fps = state.fps || 24;
         const t0 = s * dur;
         const t1 = e * dur;
-        const segFrames = Math.max(0, Math.round((t1 - t0) * fps));
+        const segDur = Math.max(0, t1 - t0);
+        const segFrames = Math.max(0, Math.round(segDur * fps));
+        const snapOn = Boolean(getWidget("snap_17k5")?.value);
         const snapped = segFrames <= 5 ? 5 : 17 * Math.ceil((segFrames - 5) / 17) + 5;
-        rangeInfoEl.textContent = `Trim: ${t0.toFixed(2)}s–${t1.toFixed(2)}s (${segFrames}f→${snapped}f)`;
+        const frameTxt = (snapOn && snapped !== segFrames) ? `${segFrames}f→${snapped}f` : `${segFrames}f`;
+        rangeInfoEl.textContent = `Trim: ${segDur.toFixed(2)}s (${t0.toFixed(2)}s–${t1.toFixed(2)}s, ${frameTxt})`;
 
         filmToggleBtn.textContent = state.filmstripOn ? "🎞 ON" : "🎞 OFF";
         zoomResetBtn.textContent = `${state.filmstripZoom.toFixed(1)}x`;
