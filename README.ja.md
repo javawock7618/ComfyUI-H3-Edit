@@ -140,7 +140,6 @@ pip install -r requirements.txt
 | ソケット名 | 型 | 説明 |
 | :--- | :--- | :--- |
 | `prompt_input` | `STRING` | 外部プロンプト入力（接続時はノード内の Edit Prompt 欄を上書きします） |
-| `ref_image` | `IMAGE` | 任意の参照画像（1フレーム目編集画像を使う FFP ワークフロー等） |
 | `latent_upscale_model` | `LATENT_UPSCALE_MODEL` | Pass 2 高解像度リファイン用の MiniMax-H3 Latent Upscale モデル |
 | `optical_flow_model` | `*` | `VideoDeflicker` 用のオプティカルフローモデル（未接続時は自動スキップ） |
 
@@ -183,6 +182,10 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.7**
+  - 外部入力ソケット `ref_image` を廃止し、`ComfyUI-H3-Bridge` と同形式の内蔵 **Reference Images（`Pic 1`〜`Pic 4`）** 4 スロット UI を追加（クリック読込・複数枚ドラッグ＆ドロップ・個別／一括クリア・スロット間ドラッグ並び替え・ワークフロー保存対応）。
+  - 読み込んだ内蔵参照画像（`ref_image_0`〜`ref_image_3`、EXIF 回転補正対応）を全 3 モード（`addguide_edit` / `refvideo_no_lora` / `latent_inpaint`）の Pass 1 および Pass 2 の `MiniMaxH3ReferenceToVideo` へ引き継ぐよう対応。
+  - ノードウィンドウの縦横リサイズに合わせてフィルムストリップ・参照画像スロット（`object-fit: contain`）・`Edit Prompt` 欄（見出しダブルクリックで高さリセット）が滑らかに追随するよう改善し、リサイズ時のフィルムストリップ再描画をデバウンス化。
 - **v0.2.6**
   - `web/h3_edit.js` のタイムライントリム表記を、トリム区間の秒数が先頭で一目で分かる形式（`Trim: 6.57s (1.01s–7.58s, 158f)`）へ改善。`Snap 17k+5` が ON かつ実際にパディングが増えるときのみ `→スナップ後フレーム数` を表示し、チェックボックス切替にも即時連動。
 - **v0.2.5**

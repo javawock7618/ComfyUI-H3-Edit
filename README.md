@@ -141,7 +141,6 @@ Restart ComfyUI after installation.
 | Socket | Type | Description |
 | :--- | :--- | :--- |
 | `prompt_input` | `STRING` | External prompt override (disables the built-in Edit Prompt box while connected). |
-| `ref_image` | `IMAGE` | Optional reference image (e.g., an edited keyframe for FFP workflows). |
 | `latent_upscale_model` | `LATENT_UPSCALE_MODEL` | MiniMax-H3 latent upscale model for Pass 2 high-res refinement. |
 | `optical_flow_model` | `*` | Optical flow model for `VideoDeflicker` (auto-skipped if unconnected). |
 
@@ -184,6 +183,10 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.7**
+  - Replaced the external `ref_image` input socket with a built-in Bridge-style **Reference Images (`Pic 1`–`Pic 4`)** 4-slot UI strip supporting click upload, multi-file drag & drop, per-slot/all clear, and drag-to-reorder swapping, persisted in workflow state.
+  - Passed all loaded built-in reference images (`ref_image_0`–`ref_image_3`, EXIF-oriented) to `MiniMaxH3ReferenceToVideo` across all 3 modes (`addguide_edit`, `refvideo_no_lora`, `latent_inpaint`) in both Pass 1 and Pass 2.
+  - Added responsive node-resize scaling for the filmstrip timeline, reference image slots (`object-fit: contain`), and `Edit Prompt` box (double-click header to reset height) with debounced filmstrip redrawing.
 - **v0.2.6**
   - Improved timeline trim readout in `web/h3_edit.js` to display the trimmed duration first (`Trim: 6.57s (1.01s–7.58s, 158f)`), only showing `→snapped` when `Snap 17k+5` is ON and actually adds padding, and immediately updating when toggling `Snap 17k+5`.
 - **v0.2.5**

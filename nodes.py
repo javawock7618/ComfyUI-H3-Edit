@@ -14,7 +14,7 @@ import uuid
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 
 import inspect
 
@@ -117,6 +117,62 @@ def _resolve_video_path(video_name: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def _load_ref_image_file(rel_path: str):
+    """Loads a built-in reference image file into a float32 [1, H, W, 3] tensor in [0, 1].
+    Applies EXIF orientation transpose so rotated photos stay upright."""
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    full_path = _resolve_video_path(rel_path)
+    if not full_path or not os.path.isfile(full_path):
+        print(f"{LOG_PREFIX} Reference image not found (skipped): {rel_path}")
+        return None
+    try:
+        with Image.open(full_path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            arr = np.asarray(im, dtype=np.float32) / 255.0
+        return torch.from_numpy(arr).unsqueeze(0).contiguous()
+    except Exception as e:
+        print(f"{LOG_PREFIX} Reference image load warning ({rel_path}): {e}")
+        return None
+
+
+def _normalize_ref_images_arg(ref_images):
+    """Normalizes ref_images (list/tuple of tensors or single tensor or None) into a clean list of tensors."""
+    if ref_images is None:
+        return []
+    if isinstance(ref_images, torch.Tensor):
+        return [ref_images]
+    if isinstance(ref_images, (list, tuple)):
+        return [im for im in ref_images if isinstance(im, torch.Tensor)]
+    return []
+
+
+def _inject_ref_images_into_r2v_kwargs(r2v_kwargs: dict, param_names: set, ref_images_list: list):
+    """Populates V3 Autogrow `ref_images` dict (or legacy flat `ref_image_N` kwargs) for MiniMaxH3ReferenceToVideo.
+    Returns list of injected ref labels (e.g. ['ref_image_0', 'ref_image_1'])."""
+    valid = _normalize_ref_images_arg(ref_images_list)
+    if not valid:
+        return []
+    labels = [f"ref_image_{i}" for i in range(len(valid))]
+    if not param_names or "ref_images" in param_names:
+        r2v_kwargs["ref_images"] = {f"ref_image_{i}": img for i, img in enumerate(valid)}
+        return labels
+
+    injected = []
+    for i, img in enumerate(valid):
+        rk = f"ref_image_{i}"
+        if rk in param_names:
+            r2v_kwargs[rk] = img
+            injected.append(rk)
+        elif i == 0:
+            for alt in ("ref_image_1", "reference_image", "image"):
+                if alt in param_names:
+                    r2v_kwargs[alt] = img
+                    injected.append(alt)
+                    break
+    return injected
 
 
 def _read_video_frames(video_path: str, max_frames: int = 0):
@@ -1491,7 +1547,7 @@ def _build_h3_conditioning_and_latent(
     vae_audio,
     draft_video: torch.Tensor,
     fps: float,
-    ref_image=None,
+    ref_images=None,
     sam_mask_draft=None,
     mask_apply_mode: str = "post_composite",
 ):
@@ -1503,6 +1559,7 @@ def _build_h3_conditioning_and_latent(
     pos = None
     neg = negative_base
     av_latent = None
+    ref_list = _normalize_ref_images_arg(ref_images)
 
     if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
         # 1. Build base conditioning & AV latent via V3 MiniMaxH3ReferenceToVideo
@@ -1522,14 +1579,7 @@ def _build_h3_conditioning_and_latent(
                 "batch_size": 1,
                 "ref_image_size": "match",
             }
-            if ref_image is not None:
-                if not param_names or "ref_images" in param_names:
-                    r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
-                else:
-                    for rk in ("ref_image_0", "ref_image_1", "reference_image", "image"):
-                        if rk in param_names:
-                            r2v_kwargs[rk] = ref_image
-                            break
+            _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
             try:
                 res = _call_comfy_node(r2v_cls, **r2v_kwargs)
                 if len(res) >= 3:
@@ -1594,11 +1644,7 @@ def _build_h3_conditioning_and_latent(
             r2v_kwargs["ref_videos"] = {"ref_video_0": draft_video}
         else:
             r2v_kwargs["ref_video_0"] = draft_video
-        if ref_image is not None:
-            if not param_names or "ref_images" in param_names:
-                r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
-            else:
-                r2v_kwargs["ref_image_0"] = ref_image
+        _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
 
         res = _call_comfy_node(r2v_cls, **r2v_kwargs)
         if len(res) >= 3:
@@ -1614,7 +1660,34 @@ def _build_h3_conditioning_and_latent(
 
     else:
         # latent_inpaint (No LoRA): encode source video into video stream of H3 AV NestedTensor latent
-        pos = positive_base
+        if ref_list:
+            _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+            if r2v_cls is not None:
+                param_names = _get_callable_param_names(r2v_cls)
+                r2v_kwargs = {
+                    "clip": clip,
+                    "prompt": str(prompt_text or ""),
+                    "vae": vae_video,
+                    "vae_video": vae_video,
+                    "audio_vae": vae_audio,
+                    "vae_audio": vae_audio,
+                    "width": int(w),
+                    "height": int(h),
+                    "length": int(num_frames),
+                    "batch_size": 1,
+                    "ref_image_size": "match",
+                }
+                _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
+                try:
+                    res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+                    if len(res) >= 3:
+                        pos, neg = res[0], res[1]
+                    elif len(res) >= 1:
+                        pos = res[0]
+                except Exception as e:
+                    print(f"{LOG_PREFIX} latent_inpaint MiniMaxH3ReferenceToVideo warning: {e}")
+        if pos is None:
+            pos = positive_base
         av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
         members = list(av_latent["samples"].unbind())
         video_tmpl = members[0]
@@ -1649,15 +1722,16 @@ def _build_h3_pass2_conditioning(
     target_h: int,
     target_len: int,
     p1_ref_video=None,
-    ref_image=None,
+    ref_images=None,
 ):
     """Constructs Pass 2 (Latent Upscale / Refine) conditioning via V3 MiniMaxH3ReferenceToVideo
-    so minimax_refs (ref_video_0 from Pass 1 + optional ref_image_0) are preserved during Pass 2.
+    so minimax_refs (ref_video_0 from Pass 1 + built-in ref_image_0..3) are preserved during Pass 2.
     Matches ComfyUI-H3-Context-Chain / Bridge / native MiniMax-H3 R2V Sampler Pass 2 behavior."""
     _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
     pos = None
     neg = negative_fallback
     used_refs = []
+    ref_list = _normalize_ref_images_arg(ref_images)
 
     if r2v_cls is not None:
         param_names = _get_callable_param_names(r2v_cls)
@@ -1680,15 +1754,8 @@ def _build_h3_pass2_conditioning(
             else:
                 r2v_kwargs["ref_video_0"] = p1_ref_video
             used_refs.append("ref_video_0(Pass1)")
-        if ref_image is not None:
-            if not param_names or "ref_images" in param_names:
-                r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
-            else:
-                for rk in ("ref_image_0", "ref_image_1", "reference_image", "image"):
-                    if rk in param_names:
-                        r2v_kwargs[rk] = ref_image
-                        break
-            used_refs.append("ref_image_0")
+        if ref_list:
+            used_refs.extend(_inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list))
 
         try:
             res = _call_comfy_node(r2v_cls, **r2v_kwargs)
@@ -1734,7 +1801,7 @@ def _sample_refvideo_windowed(
     vae_audio,
     draft_video: torch.Tensor,
     fps: float,
-    ref_image,
+    ref_images,
     draft_mask,
     mask_apply_mode: str,
     context_length: int,
@@ -1809,7 +1876,7 @@ def _sample_refvideo_windowed(
             vae_audio=vae_audio,
             draft_video=win_video,
             fps=fps,
-            ref_image=ref_image,
+            ref_images=ref_images,
             sam_mask_draft=None,
             mask_apply_mode="off",
         )
@@ -2122,7 +2189,6 @@ class ComfyUIH3Edit:
             },
             "optional": {
                 "prompt_input": ("STRING", {"forceInput": True, "tooltip": "Optional external prompt override."}),
-                "ref_image": ("IMAGE", {"tooltip": "Optional reference image (e.g. edited first frame for FFP LoRA)."}),
                 "latent_upscale_model": ("LATENT_UPSCALE_MODEL", {"tooltip": "Optional MiniMax-H3 latent upscale model for Pass 2."}),
                 "optical_flow_model": ("*", {"tooltip": "Optional optical flow model for VideoDeflicker."}),
             },
@@ -2175,7 +2241,6 @@ class ComfyUIH3Edit:
         fg_diff_gate=0.08,
         manual_mask_track=True,
         prompt_input=None,
-        ref_image=None,
         latent_upscale_model=None,
         optical_flow_model=None,
         unique_id=None,
@@ -2191,6 +2256,19 @@ class ComfyUIH3Edit:
         video_path = _resolve_video_path(video_name)
         if not video_path:
             raise ValueError("No video loaded in ComfyUI-H3-Edit. Please drop or select a video in the node UI.")
+
+        raw_ref_names = st.get("refImages", [])
+        ref_images = []
+        loaded_ref_names = []
+        if isinstance(raw_ref_names, list):
+            for rname in raw_ref_names[:4]:
+                if isinstance(rname, str) and rname.strip():
+                    img_t = _load_ref_image_file(rname.strip())
+                    if img_t is not None:
+                        ref_images.append(img_t)
+                        loaded_ref_names.append(rname.strip())
+        if ref_images:
+            print(f"{LOG_PREFIX} Loaded {len(ref_images)} built-in reference image(s): {loaded_ref_names}")
 
         full_frames, fps, orig_w, orig_h = _read_video_frames(video_path)
         total_frames = full_frames.shape[0]
@@ -2412,7 +2490,7 @@ class ComfyUIH3Edit:
                     vae_audio=vae_audio,
                     draft_video=draft_video,
                     fps=fps,
-                    ref_image=ref_image,
+                    ref_images=ref_images,
                     draft_mask=draft_mask,
                     mask_apply_mode=mask_apply_mode,
                     context_length=int(context_length),
@@ -2440,7 +2518,7 @@ class ComfyUIH3Edit:
                     vae_audio=vae_audio,
                     draft_video=draft_video,
                     fps=fps,
-                    ref_image=ref_image,
+                    ref_images=ref_images,
                     sam_mask_draft=draft_mask,
                     mask_apply_mode=mask_apply_mode,
                 )
@@ -2555,7 +2633,7 @@ class ComfyUIH3Edit:
                         target_h=target_up_h,
                         target_len=int(target_gen_len),
                         p1_ref_video=p1_ref_video,
-                        ref_image=ref_image,
+                        ref_images=ref_images,
                     )
                     # Release Pass 1 decoded reference frames immediately after conditioning is built
                     p1_ref_video = None

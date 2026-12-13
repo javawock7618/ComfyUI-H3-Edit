@@ -4,7 +4,7 @@ import { api } from "../../scripts/api.js";
 const EXT_NAME = "ComfyUI.H3Edit";
 const TARGET_NODE = "ComfyUIH3Edit";
 const PROP_KEY = "h3EditState";
-const STYLE_ID = "h3ed-smart-ui-style-v17";
+const STYLE_ID = "h3ed-smart-ui-style-v20";
 
 const HIDDEN_WIDGET_NAMES = [
     "edit_mode",
@@ -405,8 +405,9 @@ function injectStylesOnce() {
         .h3ed-prompt-ta {
             width: 100%;
             box-sizing: border-box;
-            min-height: 48px;
-            height: 56px;
+            min-height: 38px;
+            max-height: 220px;
+            height: var(--h3ed-prompt-h, 58px);
             resize: vertical;
             background: #0d1118;
             color: #e2e8f0;
@@ -482,6 +483,121 @@ function injectStylesOnce() {
             border-color: #60a5fa;
             color: #fff;
             font-weight: 600;
+        }
+        /* Built-in Reference Images 4-slot strip (Bridge-style) */
+        .h3ed-ref-sec {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            padding: 4px 6px 5px 6px;
+            background: #171d29;
+            border: 1px solid #263144;
+            border-radius: 5px;
+            flex-shrink: 0;
+        }
+        .h3ed-ref-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            font-size: 9.5px;
+            color: #9fb2cc;
+        }
+        .h3ed-ref-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 5px;
+        }
+        .h3ed-ref-slot {
+            position: relative;
+            height: var(--h3ed-ref-h, 56px);
+            background: #0b0f16;
+            border: 1px dashed #32415c;
+            border-radius: 4px;
+            overflow: hidden;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: border-color 0.12s, background 0.12s;
+        }
+        .h3ed-ref-slot:hover {
+            border-color: #38bdf8;
+            background: #111827;
+        }
+        .h3ed-ref-slot.has-img {
+            border-style: solid;
+            border-color: #2f4362;
+            cursor: grab;
+        }
+        .h3ed-ref-slot.has-img:active {
+            cursor: grabbing;
+        }
+        .h3ed-ref-slot.dragging {
+            opacity: 0.35;
+            border-style: dashed;
+            border-color: #38bdf8;
+        }
+        .h3ed-ref-slot.drag-over {
+            border-style: solid;
+            border-color: #38bdf8;
+            background: #14253b;
+            box-shadow: inset 0 0 0 1px #38bdf8;
+        }
+        .h3ed-ref-thumb {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+            pointer-events: none;
+        }
+        .h3ed-ref-empty {
+            color: #64748b;
+            font-size: 9.5px;
+            text-align: center;
+            pointer-events: none;
+            padding: 0 3px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .h3ed-ref-badge {
+            position: absolute;
+            left: 3px;
+            top: 2px;
+            padding: 0 4px;
+            border-radius: 3px;
+            background: rgba(11, 15, 22, 0.82);
+            color: #7dd3fc;
+            font-size: 8.5px;
+            font-weight: 700;
+            line-height: 13px;
+            pointer-events: none;
+        }
+        .h3ed-ref-clr {
+            position: absolute;
+            right: 2px;
+            top: 2px;
+            width: 15px;
+            height: 15px;
+            border-radius: 3px;
+            border: none;
+            background: rgba(15, 23, 42, 0.85);
+            color: #f87171;
+            font-size: 9px;
+            line-height: 1;
+            cursor: pointer;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+        }
+        .h3ed-ref-slot.has-img .h3ed-ref-clr {
+            display: flex;
+        }
+        .h3ed-ref-clr:hover {
+            background: #be123c;
+            color: #fff;
         }
     `;
     document.head.appendChild(st);
@@ -600,6 +716,7 @@ function defaultState() {
         manualTrackStartIdx: 0,
         manualTrackEndIdx: 0,
         manualTrackTotalFrames: 0,
+        refImages: ["", "", "", ""],
     };
 }
 
@@ -631,6 +748,9 @@ function normalizeState(raw) {
         manualTrackStartIdx: Math.max(0, Math.round(Number(raw.manualTrackStartIdx ?? 0) || 0)),
         manualTrackEndIdx: Math.max(0, Math.round(Number(raw.manualTrackEndIdx ?? 0) || 0)),
         manualTrackTotalFrames: Math.max(0, Math.round(Number(raw.manualTrackTotalFrames ?? 0) || 0)),
+        refImages: Array.from({ length: 4 }, (_, i) => (
+            Array.isArray(raw.refImages) && typeof raw.refImages[i] === "string" ? raw.refImages[i] : ""
+        )),
     };
 }
 
@@ -665,7 +785,7 @@ function hideWidgetSafe(node, name) {
     return w;
 }
 
-const SLOT_PATTERN = /^(model|clip|vae_video|vae_audio|prompt_input|ref_image|latent_upscale_model|optical_flow_model|images|audio|mask|edited_segment|fps)$/i;
+const SLOT_PATTERN = /^(model|clip|vae_video|vae_audio|prompt_input|latent_upscale_model|optical_flow_model|images|audio|mask|edited_segment|fps)$/i;
 
 function isSizePair(val) {
     return val != null && typeof val.length === "number" && val.length >= 2;
@@ -1822,6 +1942,7 @@ function createH3EditUI(node) {
                 manualMaskPng: state.manualMaskPng,
                 manualMaskRefTime: state.manualMaskRefTime,
                 manualTrackId: state.manualTrackId,
+                refImages: [...state.refImages],
             });
         }
         if (ctrlAfterGen) {
@@ -1899,7 +2020,7 @@ function createH3EditUI(node) {
         position: relative;
         width: 100%;
         flex: 1 1 auto;
-        min-height: 140px;
+        min-height: 110px;
         background: #0a0d12;
         border: 1px solid #273143;
         border-radius: 5px;
@@ -2484,7 +2605,7 @@ function createH3EditUI(node) {
 
     const trimArea = document.createElement("div");
     trimArea.title = "Click to seek / Drag left & right handles to trim / Shift+Click to snap nearest trim edge";
-    trimArea.style.cssText = "position:relative;width:100%;height:38px;background:#0c1016;border:1px solid #2d394e;border-radius:4px;overflow:hidden;cursor:pointer;";
+    trimArea.style.cssText = "position:relative;width:100%;height:var(--h3ed-film-h, 42px);background:#0c1016;border:1px solid #2d394e;border-radius:4px;overflow:hidden;cursor:pointer;";
 
     const filmCanvas = document.createElement("canvas");
     filmCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;";
@@ -2590,10 +2711,29 @@ function createH3EditUI(node) {
     stripVideo.playsInline = true;
     stripVideo.crossOrigin = "anonymous";
     let stripJobId = 0;
+    let filmResizeTimerId = null;
+    let lastFilmW = 0;
+    let lastFilmH = 0;
+
+    function scheduleFilmstripRedraw(delayMs = 140) {
+        if (!state.videoName) return;
+        if (filmResizeTimerId !== null) clearTimeout(filmResizeTimerId);
+        filmResizeTimerId = setTimeout(() => {
+            filmResizeTimerId = null;
+            if (!isLiveGraphNode(node) || !state.videoName) return;
+            const curW = trimArea.clientWidth || 0;
+            const curH = trimArea.clientHeight || 0;
+            if (Math.abs(curW - lastFilmW) >= 4 || Math.abs(curH - lastFilmH) >= 3) {
+                drawFilmstrip();
+            }
+        }, delayMs);
+    }
 
     async function drawFilmstrip() {
         const w = Math.max(120, trimArea.clientWidth || 320);
-        const h = Math.max(24, trimArea.clientHeight || 38);
+        const h = Math.max(24, trimArea.clientHeight || 42);
+        lastFilmW = w;
+        lastFilmH = h;
         filmCanvas.width = w;
         filmCanvas.height = h;
         const ctx = filmCanvas.getContext("2d");
@@ -2874,6 +3014,11 @@ function createH3EditUI(node) {
     promptHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#9fb2cc;";
     const promptBadge = document.createElement("span");
     promptBadge.style.cssText = "font-size:9.5px;color:#38bdf8;";
+    promptHead.title = "Double-click to reset prompt height to auto-fit";
+    promptHead.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        promptTa.style.height = "";
+    });
     promptHead.append(Object.assign(document.createElement("span"), { textContent: "Edit Prompt" }), promptBadge);
 
     const wPrompt = getWidget("prompt");
@@ -2887,7 +3032,219 @@ function createH3EditUI(node) {
     });
     promptWrap.append(promptHead, promptTa);
 
-    leftCol.append(previewStage, trimSection, samBar, promptWrap);
+    // Built-in Reference Images (4 Slots: Pic 1–4, Bridge-style)
+    const refSection = document.createElement("div");
+    refSection.className = "h3ed-ref-sec";
+
+    const refHead = document.createElement("div");
+    refHead.className = "h3ed-ref-head";
+    const refTitle = document.createElement("span");
+    refTitle.textContent = "Reference Images (Picture 1–4)";
+    refTitle.title = "Built-in reference image slots passed to MiniMaxH3ReferenceToVideo (Pass 1 & Pass 2). Click or drag & drop PNG/JPG/WEBP images.";
+
+    const refHeadRight = document.createElement("div");
+    refHeadRight.style.cssText = "display:flex;align-items:center;gap:5px;";
+    const refCountBadge = document.createElement("span");
+    refCountBadge.style.cssText = "color:#7dd3fc;font-variant-numeric:tabular-nums;";
+    refCountBadge.textContent = "0/4";
+    const refClearAllBtn = document.createElement("button");
+    refClearAllBtn.type = "button";
+    refClearAllBtn.className = "h3ed-btn";
+    refClearAllBtn.textContent = "Clear";
+    refClearAllBtn.title = "Clear all built-in reference images";
+    refClearAllBtn.style.cssText = "padding:1px 6px;font-size:9.5px;";
+    refClearAllBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    refClearAllBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    refHeadRight.append(refCountBadge, refClearAllBtn);
+    refHead.append(refTitle, refHeadRight);
+
+    const refGrid = document.createElement("div");
+    refGrid.className = "h3ed-ref-grid";
+
+    const refSlotEls = [];
+    let pendingRefSlotIdx = 0;
+    let draggingRefSlotIdx = -1;
+    let suppressRefSlotClickUntil = 0;
+    const refFileInput = document.createElement("input");
+    refFileInput.type = "file";
+    refFileInput.accept = "image/*";
+    refFileInput.multiple = true;
+    refFileInput.style.display = "none";
+
+    function renderRefSlots() {
+        let filled = 0;
+        for (let i = 0; i < 4; i++) {
+            const fname = (Array.isArray(state.refImages) && typeof state.refImages[i] === "string") ? state.refImages[i].trim() : "";
+            const { slot, thumb, emptyLbl } = refSlotEls[i];
+            if (fname) {
+                filled++;
+                slot.classList.add("has-img");
+                slot.draggable = true;
+                thumb.src = buildViewUrl(fname);
+                thumb.style.display = "block";
+                emptyLbl.style.display = "none";
+                slot.title = `Picture ${i + 1}: ${fname} (drag to reorder / click or drop to replace)`;
+            } else {
+                slot.classList.remove("has-img");
+                slot.draggable = false;
+                thumb.removeAttribute("src");
+                thumb.style.display = "none";
+                emptyLbl.style.display = "block";
+                slot.title = `Picture ${i + 1}: Click or drag & drop an image`;
+            }
+        }
+        refCountBadge.textContent = `${filled}/4`;
+    }
+
+    async function handleRefFiles(files, startIdx) {
+        const list = Array.from(files || []).filter((f) => f && (!f.type || f.type.startsWith("image/")));
+        if (list.length === 0) return;
+        statusText.textContent = "Uploading ref...";
+        try {
+            let idx = clamp(startIdx, 0, 3);
+            for (const f of list) {
+                if (idx > 3) break;
+                const uploadedName = await uploadVideoFile(f);
+                state.refImages[idx] = uploadedName;
+                idx++;
+            }
+            renderRefSlots();
+            syncStateToWidget();
+            statusText.textContent = "Ref loaded";
+        } catch (err) {
+            statusText.textContent = "Ref upload err";
+            console.error(`[${EXT_NAME}] Ref image upload error:`, err);
+        }
+    }
+
+    refFileInput.onchange = async (e) => {
+        const files = e.target.files;
+        if (files && files.length > 0) {
+            await handleRefFiles(files, pendingRefSlotIdx);
+        }
+        refFileInput.value = "";
+    };
+
+    refClearAllBtn.onclick = (e) => {
+        e.stopPropagation();
+        state.refImages = ["", "", "", ""];
+        renderRefSlots();
+        syncStateToWidget();
+    };
+
+    for (let i = 0; i < 4; i++) {
+        const slot = document.createElement("div");
+        slot.className = "h3ed-ref-slot";
+        const thumb = document.createElement("img");
+        thumb.className = "h3ed-ref-thumb";
+        thumb.style.display = "none";
+        const emptyLbl = document.createElement("span");
+        emptyLbl.className = "h3ed-ref-empty";
+        emptyLbl.textContent = `+ Pic ${i + 1}`;
+        const badge = document.createElement("span");
+        badge.className = "h3ed-ref-badge";
+        badge.textContent = `Pic ${i + 1}`;
+        const clrBtn = document.createElement("button");
+        clrBtn.type = "button";
+        clrBtn.className = "h3ed-ref-clr";
+        clrBtn.textContent = "✕";
+        clrBtn.title = `Clear Picture ${i + 1}`;
+        clrBtn.draggable = false;
+        clrBtn.addEventListener("dragstart", (e) => { e.preventDefault(); e.stopPropagation(); });
+        clrBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        clrBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+        clrBtn.onclick = (e) => {
+            e.stopPropagation();
+            state.refImages[i] = "";
+            renderRefSlots();
+            syncStateToWidget();
+        };
+
+        slot.addEventListener("pointerdown", (e) => e.stopPropagation());
+        slot.addEventListener("mousedown", (e) => e.stopPropagation());
+        slot.onclick = (e) => {
+            e.stopPropagation();
+            if (Date.now() < suppressRefSlotClickUntil) return;
+            pendingRefSlotIdx = i;
+            refFileInput.click();
+        };
+        slot.addEventListener("dragstart", (e) => {
+            const fname = (Array.isArray(state.refImages) && typeof state.refImages[i] === "string") ? state.refImages[i].trim() : "";
+            if (!fname) {
+                e.preventDefault();
+                return;
+            }
+            e.stopPropagation();
+            draggingRefSlotIdx = i;
+            slot.classList.add("dragging");
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = "move";
+                try { e.dataTransfer.setData("text/x-h3ed-ref-slot", String(i)); } catch {}
+            }
+        });
+        slot.addEventListener("dragend", (e) => {
+            e.stopPropagation();
+            draggingRefSlotIdx = -1;
+            suppressRefSlotClickUntil = Date.now() + 250;
+            for (const item of refSlotEls) {
+                item.slot.classList.remove("dragging", "drag-over");
+            }
+        });
+        slot.addEventListener("dragover", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const isInternal = draggingRefSlotIdx >= 0 || Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("text/x-h3ed-ref-slot"));
+            if (isInternal) {
+                if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                if (draggingRefSlotIdx !== i) slot.classList.add("drag-over");
+            } else {
+                slot.classList.add("drag-over");
+            }
+        });
+        slot.addEventListener("dragleave", (e) => {
+            e.stopPropagation();
+            slot.classList.remove("drag-over");
+        });
+        slot.addEventListener("drop", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            slot.classList.remove("drag-over");
+            let fromIdx = draggingRefSlotIdx;
+            if (fromIdx < 0 && e.dataTransfer) {
+                const rawIdx = e.dataTransfer.getData("text/x-h3ed-ref-slot");
+                if (rawIdx !== "" && rawIdx != null) {
+                    const parsed = Number(rawIdx);
+                    if (Number.isInteger(parsed)) fromIdx = parsed;
+                }
+            }
+            if (fromIdx >= 0 && fromIdx < 4) {
+                draggingRefSlotIdx = -1;
+                suppressRefSlotClickUntil = Date.now() + 250;
+                for (const item of refSlotEls) {
+                    item.slot.classList.remove("dragging", "drag-over");
+                }
+                if (fromIdx !== i) {
+                    const tmp = state.refImages[fromIdx] || "";
+                    state.refImages[fromIdx] = state.refImages[i] || "";
+                    state.refImages[i] = tmp;
+                    renderRefSlots();
+                    syncStateToWidget();
+                }
+                return;
+            }
+            if (e.dataTransfer?.files?.length) {
+                await handleRefFiles(e.dataTransfer.files, i);
+            }
+        });
+
+        slot.append(thumb, emptyLbl, badge, clrBtn);
+        refGrid.appendChild(slot);
+        refSlotEls.push({ slot, thumb, emptyLbl });
+    }
+
+    refSection.append(refHead, refGrid, refFileInput);
+
+    leftCol.append(previewStage, trimSection, samBar, refSection, promptWrap);
 
     // ---------------- RIGHT COLUMN: Folder-Tab Settings Panel ----------------
     const rightCol = document.createElement("div");
@@ -3991,9 +4348,23 @@ function createH3EditUI(node) {
     api?.addEventListener?.("execution_interrupted", onExecInterrupted);
     api?.addEventListener?.("execution_error", onExecError);
 
+    function updateResponsiveLayout() {
+        const lh = leftCol.clientHeight || root.clientHeight || 0;
+        const lw = leftCol.clientWidth || 0;
+        if (lh < 120 || lw < 120) return;
+        const filmH = clamp(Math.round(lh * 0.072), 30, 68);
+        const slotW = Math.max(40, (lw - 27) / 4);
+        const refH = clamp(Math.min(Math.round(lh * 0.112), Math.round(slotW * 0.68)), 38, 112);
+        const promptH = clamp(Math.round(lh * 0.115), 40, 160);
+        root.style.setProperty("--h3ed-film-h", `${filmH}px`);
+        root.style.setProperty("--h3ed-ref-h", `${refH}px`);
+        root.style.setProperty("--h3ed-prompt-h", `${promptH}px`);
+    }
+
     const resizeObs = new ResizeObserver(() => {
+        updateResponsiveLayout();
         renderMaskOverlay();
-        if (state.videoName) drawFilmstrip();
+        scheduleFilmstripRedraw(140);
     });
     resizeObs.observe(root);
 
@@ -4015,6 +4386,7 @@ function createH3EditUI(node) {
         if (state.videoName) attachVideoByName(state.videoName, { preserveManualMask: true });
         else updateTrimUI();
         loadManualMaskFromDataUrl(state.manualMaskPng);
+        renderRefSlots();
         syncPaintUI();
         ioCtrl.scheduleRestoreCollapse();
         return r;
@@ -4023,6 +4395,10 @@ function createH3EditUI(node) {
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
         stripJobId++;
+        if (filmResizeTimerId !== null) {
+            clearTimeout(filmResizeTimerId);
+            filmResizeTimerId = null;
+        }
         stopPlaySyncLoop();
         stopSamCreepTimer();
         if (overlayRafId !== null) {
@@ -4092,6 +4468,7 @@ function createH3EditUI(node) {
     if (state.videoName) attachVideoByName(state.videoName, { preserveManualMask: true });
     else updateTrimUI();
     loadManualMaskFromDataUrl(state.manualMaskPng);
+    renderRefSlots();
     syncPaintUI();
     ioCtrl.scheduleRestoreCollapse();
 
@@ -4106,7 +4483,7 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const r = origOnCreated?.apply(this, arguments);
             createH3EditUI(this);
-            this.setSize?.([800, 620]);
+            this.setSize?.([820, 680]);
             return r;
         };
     },
