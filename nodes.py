@@ -1422,8 +1422,21 @@ def _create_empty_h3_av_latent(width: int, height: int, length: int, batch_size:
     return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
 
 
+def _build_h3_latent_binary_mask(sam_mask_bhw: torch.Tensor, tgt_t: int, lh: int, lw: int, threshold: float = 0.25) -> torch.Tensor:
+    """Downsamples pixel-space mask [F, H, W] to H3 video latent grid [1, 1, tgt_t, lh, lw]
+    using 3D max pooling + hard binary 0/1 thresholding.
+    Prevents trilinear downsampling from turning narrow/moving masks into fractional (0.2~0.8) values
+    that cause KSamplerX0Inpaint to repeatedly mix original latent into the regenerating region."""
+    m = sam_mask_bhw.detach().float().clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)  # [1, 1, F, H, W]
+    if m.shape[2] >= tgt_t and m.shape[3] >= lh and m.shape[4] >= lw:
+        m_lat = F.adaptive_max_pool3d(m, output_size=(tgt_t, lh, lw))
+    else:
+        m_lat = F.interpolate(m, size=(tgt_t, lh, lw), mode="nearest-exact")
+    return (m_lat >= float(threshold)).float()
+
+
 def _apply_h3_av_noise_mask(av_latent, sam_mask_bhw: torch.Tensor):
-    """Applies a spatial-temporal mask [F, H, W] to the video stream of an H3 AV NestedTensor latent."""
+    """Applies a hard binary spatial-temporal mask [F, H, W] to the video stream of an H3 AV NestedTensor latent."""
     if sam_mask_bhw is None or not isinstance(av_latent, dict):
         return av_latent
     if not _is_nested_av_latent(av_latent):
@@ -1435,10 +1448,8 @@ def _apply_h3_av_noise_mask(av_latent, sam_mask_bhw: torch.Tensor):
     video_tmpl = members[0]  # [B, C, T, LH, LW]
     b, c, tgt_t, lh, lw = video_tmpl.shape
 
-    # Downsample mask [F, H, W] -> [1, 1, tgt_t, lh, lw]
-    m = sam_mask_bhw.detach().float().clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)  # [1, 1, F, H, W]
-    m = F.interpolate(m, size=(tgt_t, lh, lw), mode="trilinear", align_corners=False)
-    vmask = m.to(device=video_tmpl.device, dtype=video_tmpl.dtype).expand(b, c, tgt_t, lh, lw).contiguous()
+    m_bin = _build_h3_latent_binary_mask(sam_mask_bhw, tgt_t, lh, lw, threshold=0.25)
+    vmask = m_bin.to(device=video_tmpl.device, dtype=video_tmpl.dtype).expand(b, c, tgt_t, lh, lw).contiguous()
 
     mask_members = [vmask]
     for extra in members[1:]:
@@ -1449,24 +1460,47 @@ def _apply_h3_av_noise_mask(av_latent, sam_mask_bhw: torch.Tensor):
     return out
 
 
-def _inject_video_into_av_latent(av_latent, vae_video, video_bhwc: torch.Tensor):
+def _encode_video_to_h3_latent(vae_video, video_bhwc: torch.Tensor, target_shape) -> torch.Tensor:
+    """Encodes video_bhwc [F, H, W, C] with H3 Video VAE and aligns temporal/spatial dimensions
+    to target_shape (B, C, T, LH, LW) using edge-frame repetition instead of zero padding."""
+    _, _, tgt_t, tgt_h, tgt_w = target_shape
+    encoded = vae_video.encode(video_bhwc[:, :, :, :3])
+    if encoded.ndim == 4:
+        encoded = encoded.unsqueeze(0).movedim(1, 2)
+    if encoded.shape[-3] > tgt_t:
+        encoded = encoded[..., :tgt_t, :, :]
+    elif encoded.shape[-3] < tgt_t:
+        pad_t = encoded[..., -1:, :, :].repeat(1, 1, tgt_t - encoded.shape[-3], 1, 1)
+        encoded = torch.cat([encoded, pad_t], dim=-3)
+    if encoded.shape[-2] != tgt_h or encoded.shape[-1] != tgt_w:
+        b, c, t, eh, ew = encoded.shape
+        x = encoded.permute(0, 2, 1, 3, 4).reshape(b * t, c, eh, ew)
+        x = F.interpolate(x, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
+        encoded = x.reshape(b, t, c, tgt_h, tgt_w).permute(0, 2, 1, 3, 4).contiguous()
+    return encoded
+
+
+def _inject_video_into_av_latent(av_latent, vae_video, video_bhwc: torch.Tensor, keep_inside_mask_bhw: torch.Tensor = None):
     """Encodes source video_bhwc [F, H, W, C] into the video stream of an H3 AV NestedTensor latent
-    so denoise < 1.0 and latent_mask preserve real source video structure instead of zeros."""
+    so denoise < 1.0 and latent_mask preserve real source video structure instead of zeros.
+    When keep_inside_mask_bhw is provided, only the unmasked (outside) region is replaced with
+    the clean encoded source latent while preserving the existing latent inside the mask."""
     if vae_video is None or video_bhwc is None or not _is_nested_av_latent(av_latent):
         return av_latent
     try:
         members = list(av_latent["samples"].unbind())
         video_tmpl = members[0]
-        encoded = vae_video.encode(video_bhwc[:, :, :, :3])
-        if encoded.ndim == 4:
-            encoded = encoded.unsqueeze(0).movedim(1, 2)
-        tgt_t = video_tmpl.shape[-3]
-        if encoded.shape[-3] > tgt_t:
-            encoded = encoded[..., :tgt_t, :, :]
-        elif encoded.shape[-3] < tgt_t:
-            pad_t = video_tmpl[..., : tgt_t - encoded.shape[-3], :, :].to(encoded.device, encoded.dtype)
-            encoded = torch.cat([encoded, pad_t], dim=-3)
-        members[0] = encoded.to(device=video_tmpl.device, dtype=video_tmpl.dtype)
+        encoded = _encode_video_to_h3_latent(vae_video, video_bhwc, video_tmpl.shape).to(
+            device=video_tmpl.device, dtype=video_tmpl.dtype
+        )
+        if keep_inside_mask_bhw is not None:
+            _, _, tgt_t, lh, lw = video_tmpl.shape
+            m_bin = _build_h3_latent_binary_mask(keep_inside_mask_bhw, tgt_t, lh, lw, threshold=0.25).to(
+                device=video_tmpl.device, dtype=video_tmpl.dtype
+            )
+            members[0] = (video_tmpl * m_bin + encoded * (1.0 - m_bin)).contiguous()
+        else:
+            members[0] = encoded
         out = dict(av_latent)
         out["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
         return out
@@ -1689,20 +1723,7 @@ def _build_h3_conditioning_and_latent(
         if pos is None:
             pos = positive_base
         av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
-        members = list(av_latent["samples"].unbind())
-        video_tmpl = members[0]
-        encoded = vae_video.encode(draft_video[:, :, :, :3])
-        if encoded.ndim == 4:
-            encoded = encoded.unsqueeze(0).movedim(1, 2)
-        tgt_t = video_tmpl.shape[-3]
-        if encoded.shape[-3] > tgt_t:
-            encoded = encoded[..., :tgt_t, :, :]
-        elif encoded.shape[-3] < tgt_t:
-            pad_t = video_tmpl[..., : tgt_t - encoded.shape[-3], :, :].to(encoded.device, encoded.dtype)
-            encoded = torch.cat([encoded, pad_t], dim=-3)
-        members[0] = encoded.to(video_tmpl.device, video_tmpl.dtype)
-        av_latent = dict(av_latent)
-        av_latent["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
+        av_latent = _inject_video_into_av_latent(av_latent, vae_video, draft_video)
 
     # Apply latent noise mask when requested
     if sam_mask_draft is not None and (mask_apply_mode in ("latent_mask", "both") or edit_mode == "latent_inpaint"):
@@ -2427,12 +2448,14 @@ class ComfyUIH3Edit:
             raw_prompt = raw_prompt.strip()
             clean_prompt = re.sub(r"^\s*vfx_edit\s*:\s*", "", raw_prompt, flags=re.IGNORECASE).strip()
 
-            final_prompt = raw_prompt
             if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
+                final_prompt = raw_prompt
                 if final_prompt and not final_prompt.lower().startswith("vfx_edit:"):
                     final_prompt = f"vfx_edit: {final_prompt}"
                 elif not final_prompt:
                     final_prompt = "vfx_edit:"
+            else:
+                final_prompt = clean_prompt
 
             positive_base = _encode_prompt(work_clip, final_prompt)
             negative_base = _encode_prompt(work_clip, "")
@@ -2593,6 +2616,11 @@ class ComfyUIH3Edit:
 
                     p2_noise_mask_applied = False
                     if has_any_mask and (mask_apply_mode in ("latent_mask", "both") or edit_mode == "latent_inpaint"):
+                        full_res_src = _resize_images(gen_frames_input, target_up_w, target_up_h)
+                        p2_latent_in = _inject_video_into_av_latent(
+                            p2_latent_in, vae_video, full_res_src, keep_inside_mask_bhw=proc_mask_gen
+                        )
+                        del full_res_src
                         p2_latent_in = _apply_h3_av_noise_mask(p2_latent_in, proc_mask_gen)
                         p2_noise_mask_applied = True
 

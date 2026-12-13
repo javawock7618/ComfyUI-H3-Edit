@@ -183,6 +183,10 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.8**
+  - Fixed `latent_inpaint` blurry/noisy mask artifacts in `nodes.py`: replaced `trilinear` latent mask downsampling with `adaptive_max_pool3d` + hard binary (`0/1`) thresholding (`_build_h3_latent_binary_mask`), pinned unmasked Pass 2 background latents to clean full-res source VAE latents, replaced zero temporal padding with edge-frame repetition (`_encode_video_to_h3_latent`), and automatically stripped the `vfx_edit:` prefix in non-AddGuide modes.
+  - Added automatic recommended `Mask Apply` selection when switching `Edit Mode` (`latent_inpaint` → `both`, `addguide_edit` / `refvideo_no_lora` → `post_composite`) while preserving saved workflow values on reload.
+  - Added a dynamic color-coded **Mode TIPS** box directly below `Edit Mode` in the `Edit / Mask` tab explaining each mode's strengths and recommended settings.
 - **v0.2.7**
   - Replaced the external `ref_image` input socket with a built-in Bridge-style **Reference Images (`Pic 1`–`Pic 4`)** 4-slot UI strip supporting click upload, multi-file drag & drop, per-slot/all clear, and drag-to-reorder swapping, persisted in workflow state.
   - Passed all loaded built-in reference images (`ref_image_0`–`ref_image_3`, EXIF-oriented) to `MiniMaxH3ReferenceToVideo` across all 3 modes (`addguide_edit`, `refvideo_no_lora`, `latent_inpaint`) in both Pass 1 and Pass 2.

@@ -4,7 +4,7 @@ import { api } from "../../scripts/api.js";
 const EXT_NAME = "ComfyUI.H3Edit";
 const TARGET_NODE = "ComfyUIH3Edit";
 const PROP_KEY = "h3EditState";
-const STYLE_ID = "h3ed-smart-ui-style-v20";
+const STYLE_ID = "h3ed-smart-ui-style-v21";
 
 const HIDDEN_WIDGET_NAMES = [
     "edit_mode",
@@ -598,6 +598,37 @@ function injectStylesOnce() {
         .h3ed-ref-clr:hover {
             background: #be123c;
             color: #fff;
+        }
+        .h3ed-mode-tip {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 4px 6px;
+            background: #111827;
+            border: 1px solid #243247;
+            border-left: 2.5px solid #38bdf8;
+            border-radius: 4px;
+            font-size: 9.5px;
+            line-height: 1.35;
+            color: #9fb2cc;
+            flex-shrink: 0;
+        }
+        .h3ed-mode-tip-title {
+            color: #7dd3fc;
+            font-weight: 700;
+            font-size: 9.5px;
+        }
+        .h3ed-mode-tip.mode-refvideo {
+            border-left-color: #a78bfa;
+        }
+        .h3ed-mode-tip.mode-refvideo .h3ed-mode-tip-title {
+            color: #c4b5fd;
+        }
+        .h3ed-mode-tip.mode-inpaint {
+            border-left-color: #f59e0b;
+        }
+        .h3ed-mode-tip.mode-inpaint .h3ed-mode-tip-title {
+            color: #fcd34d;
         }
     `;
     document.head.appendChild(st);
@@ -3344,9 +3375,34 @@ function createH3EditUI(node) {
     const rFgBlur = makeRow("FG Blur", numFgBlur.box, tipFgBlur);
     const rFgGate = makeRow("Diff Gate", numFgGate.box, tipFgGate);
 
+    const MODE_TIPS = {
+        addguide_edit: {
+            cls: "",
+            title: "💡 Best for: Motion-locked edits & partial swaps",
+            body: "Strongest for outfit/object swaps, removal, lighting & VFX with strict motion lock. Uses Edit LoRA + post_composite (sol-attn recommended with Ref Pics).",
+        },
+        refvideo_no_lora: {
+            cls: "mode-refvideo",
+            title: "💡 Best for: Strong Ref Pic & style/silhouette shifts",
+            body: "No LoRA needed. Follows Picture 1–4 & major look changes more freely than AddGuide (slight motion drift possible). Uses post_composite.",
+        },
+        latent_inpaint: {
+            cls: "mode-inpaint",
+            title: "💡 Best for: No-LoRA localized mask repaint",
+            body: "Locks unmasked background in latent space for clean spot removal/fixes without Edit LoRA. Use Denoise 1.00 + Mask Apply=both (bypass PDD/SPEED).",
+        },
+    };
+    const modeTipBox = document.createElement("div");
+    modeTipBox.className = "h3ed-mode-tip";
+    const modeTipTitle = document.createElement("div");
+    modeTipTitle.className = "h3ed-mode-tip-title";
+    const modeTipBody = document.createElement("div");
+    modeTipBox.append(modeTipTitle, modeTipBody);
+
     paneEdit.append(
         Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Edit Mode & LoRA" }),
         makeRow("Edit Mode", selEditMode, tipEditMode),
+        modeTipBox,
         rVfxLora,
         rVfxStr,
         Object.assign(document.createElement("div"), { className: "h3ed-div" }),
@@ -3517,6 +3573,12 @@ function createH3EditUI(node) {
         if (mode === "addguide_vfx_edit") { mode = "addguide_edit"; const wm = getWidget("edit_mode"); if (wm) wm.value = "addguide_edit"; }
         selEditMode.value = mode;
 
+        const mTip = MODE_TIPS[mode] || MODE_TIPS.addguide_edit;
+        modeTipBox.className = mTip.cls ? `h3ed-mode-tip ${mTip.cls}` : "h3ed-mode-tip";
+        modeTipTitle.textContent = mTip.title;
+        modeTipBody.textContent = mTip.body;
+        modeTipBox.title = `${mTip.title} — ${mTip.body}`;
+
         const promptLinked = isInputConnected(node, "prompt_input");
         promptTa.disabled = promptLinked;
         promptTa.classList.toggle("linked", promptLinked);
@@ -3599,7 +3661,17 @@ function createH3EditUI(node) {
         chkSnap.checked = Boolean(getWidget("snap_17k5")?.value);
     }
 
-    selEditMode.addEventListener("change", syncSettingsUI);
+    selEditMode.addEventListener("change", () => {
+        const nextMode = String(selEditMode.value || "addguide_edit");
+        const recMaskMode = nextMode === "latent_inpaint" ? "both" : "post_composite";
+        const wMaskMode = getWidget("mask_apply_mode");
+        if (wMaskMode) {
+            wMaskMode.value = recMaskMode;
+            wMaskMode.callback?.(recMaskMode);
+        }
+        selMaskMode.value = recMaskMode;
+        syncSettingsUI();
+    });
     selMaskMode.addEventListener("change", syncSettingsUI);
 
     function updateTrimUI() {
