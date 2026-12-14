@@ -1693,36 +1693,39 @@ def _build_h3_conditioning_and_latent(
         av_latent = _inject_video_into_av_latent(av_latent, vae_video, draft_video)
 
     else:
-        # latent_inpaint (No LoRA): encode source video into video stream of H3 AV NestedTensor latent
-        if ref_list:
-            _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
-            if r2v_cls is not None:
-                param_names = _get_callable_param_names(r2v_cls)
-                r2v_kwargs = {
-                    "clip": clip,
-                    "prompt": str(prompt_text or ""),
-                    "vae": vae_video,
-                    "vae_video": vae_video,
-                    "audio_vae": vae_audio,
-                    "vae_audio": vae_audio,
-                    "width": int(w),
-                    "height": int(h),
-                    "length": int(num_frames),
-                    "batch_size": 1,
-                    "ref_image_size": "match",
-                }
-                _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
-                try:
-                    res = _call_comfy_node(r2v_cls, **r2v_kwargs)
-                    if len(res) >= 3:
-                        pos, neg = res[0], res[1]
-                    elif len(res) >= 1:
-                        pos = res[0]
-                except Exception as e:
-                    print(f"{LOG_PREFIX} latent_inpaint MiniMaxH3ReferenceToVideo warning: {e}")
+        # latent_inpaint (No LoRA): always build native H3 conditioning via MiniMaxH3ReferenceToVideo
+        # (even with 0 ref images; raw CLIPTextEncode lacks H3 conditioning formatting/metadata and causes mosaic artifacts)
+        _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+        if r2v_cls is not None:
+            param_names = _get_callable_param_names(r2v_cls)
+            r2v_kwargs = {
+                "clip": clip,
+                "prompt": str(prompt_text or ""),
+                "vae": vae_video,
+                "vae_video": vae_video,
+                "audio_vae": vae_audio,
+                "vae_audio": vae_audio,
+                "width": int(w),
+                "height": int(h),
+                "length": int(num_frames),
+                "batch_size": 1,
+                "ref_image_size": "match",
+            }
+            _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
+            try:
+                res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+                if len(res) >= 3:
+                    pos, neg, av_latent = res[0], res[1], res[2]
+                elif len(res) == 2:
+                    pos, av_latent = res[0], res[1]
+                elif len(res) >= 1:
+                    pos = res[0]
+            except Exception as e:
+                print(f"{LOG_PREFIX} latent_inpaint MiniMaxH3ReferenceToVideo warning: {e}")
         if pos is None:
             pos = positive_base
-        av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
+        if not _is_nested_av_latent(av_latent):
+            av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
         av_latent = _inject_video_into_av_latent(av_latent, vae_video, draft_video)
 
     # Apply latent noise mask when requested

@@ -182,6 +182,8 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.9**
+  - 参照画像が未設定の状態で `latent_inpaint` を実行した際に白いモザイク状になる不具合を修正：参照画像 0 枚のときも素の `CLIPTextEncode` へフォールバックせず、常に `MiniMaxH3ReferenceToVideo` 経由で MiniMax-H3 正規のコンディショニングとベース AV Latent を構築するよう改善。
 - **v0.2.8**
   - `latent_inpaint` でマスク内が白いノイズ塊になる不具合を修正（`nodes.py`）：Latent 空間マスク縮小を `trilinear` から `adaptive_max_pool3d` ＋ハード 0/1 二値化（`_build_h3_latent_binary_mask`）へ変更、Pass 2 のマスク外背景を元動画フル解像度 VAE Latent でピン留め、時間長パディングのゼロ埋めを末尾フレーム複製（`_encode_video_to_h3_latent`）へ修正、非 AddGuide モードでの `vfx_edit:` プレフィックス自動除去を追加。
   - `Edit Mode` 切替時に推奨 `Mask Apply` を自動選択（`latent_inpaint` → `both`、`addguide_edit` / `refvideo_no_lora` → `post_composite`）するよう改善（ワークフロー再読込時の保存値は維持）。

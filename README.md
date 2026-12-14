@@ -183,6 +183,8 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.9**
+  - Fixed white mosaic/noise artifacts in `latent_inpaint` mode when no reference images are loaded: Pass 1 now always builds native MiniMax-H3 conditioning and base AV latent via `MiniMaxH3ReferenceToVideo` even with 0 reference images (matching `addguide_edit` behavior) instead of falling back to raw `CLIPTextEncode`.
 - **v0.2.8**
   - Fixed `latent_inpaint` blurry/noisy mask artifacts in `nodes.py`: replaced `trilinear` latent mask downsampling with `adaptive_max_pool3d` + hard binary (`0/1`) thresholding (`_build_h3_latent_binary_mask`), pinned unmasked Pass 2 background latents to clean full-res source VAE latents, replaced zero temporal padding with edge-frame repetition (`_encode_video_to_h3_latent`), and automatically stripped the `vfx_edit:` prefix in non-AddGuide modes.
   - Added automatic recommended `Mask Apply` selection when switching `Edit Mode` (`latent_inpaint` → `both`, `addguide_edit` / `refvideo_no_lora` → `post_composite`) while preserving saved workflow values on reload.
