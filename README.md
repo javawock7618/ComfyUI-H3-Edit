@@ -183,6 +183,8 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.10**
+  - Fixed `RuntimeError: Inference tensors do not track version counter` when running SAM 3.1 `🎯 Preview` (`/h3_edit/sam3_preview`) or `🎬 Track` (`/h3_edit/sam3_track`) from HTTP worker threads after a Queue run: wrapped `_load_sam3_checkpoint()`, `_run_native_sam3_track()`, and HTTP preview/track workers in `torch.inference_mode()`, returning clean non-inference CPU mask tensors.
 - **v0.2.9**
   - Fixed white mosaic/noise artifacts in `latent_inpaint` mode when no reference images are loaded: Pass 1 now always builds native MiniMax-H3 conditioning and base AV latent via `MiniMaxH3ReferenceToVideo` even with 0 reference images (matching `addguide_edit` behavior) instead of falling back to raw `CLIPTextEncode`.
 - **v0.2.8**

@@ -182,6 +182,8 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.10**
+  - キュー実行後に HTTP ワーカースレッドから SAM 3.1 の `🎯 Preview`（`/h3_edit/sam3_preview`）や `🎬 Track`（`/h3_edit/sam3_track`）を実行した際に `RuntimeError: Inference tensors do not track version counter` が発生する不具合を修正：`_load_sam3_checkpoint()`、`_run_native_sam3_track()`、および HTTP プレビュー／トラックワーカーを `torch.inference_mode()` で保護し、戻り値を通常の非 Inference CPU テンソルへ変換して返すように改善。
 - **v0.2.9**
   - 参照画像が未設定の状態で `latent_inpaint` を実行した際に白いモザイク状になる不具合を修正：参照画像 0 枚のときも素の `CLIPTextEncode` へフォールバックせず、常に `MiniMaxH3ReferenceToVideo` 経由で MiniMax-H3 正規のコンディショニングとベース AV Latent を構築するよう改善。
 - **v0.2.8**

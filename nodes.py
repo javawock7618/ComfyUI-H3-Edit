@@ -639,7 +639,8 @@ def _load_sam3_checkpoint(ckpt_name: str):
     _, loader_cls = _find_node_class(["CheckpointLoaderSimple"])
     if loader_cls is None:
         raise RuntimeError("CheckpointLoaderSimple not found in ComfyUI.")
-    res = _call_comfy_node(loader_cls, ckpt_name=ckpt_name)
+    with torch.inference_mode():
+        res = _call_comfy_node(loader_cls, ckpt_name=ckpt_name)
     sam_model, sam_clip = res[0], res[1]
     _SAM3_MODEL_CACHE[ckpt_name] = (sam_model, sam_clip)
     return sam_model, sam_clip
@@ -673,12 +674,16 @@ def _run_native_sam3_track(images_bhwc: torch.Tensor, sam3_prompt: str, sam3_che
         except Exception:
             pass
     try:
-        return _run_native_sam3_track_impl(
-            images_bhwc,
-            sam3_prompt=sam3_prompt,
-            sam3_checkpoint=sam3_checkpoint,
-            sam3_threshold=sam3_threshold,
-        )
+        with torch.inference_mode():
+            res_mask = _run_native_sam3_track_impl(
+                images_bhwc,
+                sam3_prompt=sam3_prompt,
+                sam3_checkpoint=sam3_checkpoint,
+                sam3_threshold=sam3_threshold,
+            )
+        if isinstance(res_mask, torch.Tensor):
+            return torch.from_numpy(res_mask.detach().cpu().float().numpy().copy())
+        return res_mask
     finally:
         if hid_node_progress and srv is not None:
             try:
@@ -2833,6 +2838,10 @@ if PromptServer is not None and web is not None:
                 return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
 
             def _do_preview():
+                with torch.inference_mode():
+                    return _do_preview_inner()
+
+            def _do_preview_inner():
                 rgb_u8, f_idx, v_fps = _read_single_frame_at_time(video_path, time_sec)
                 frame_t = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).unsqueeze(0)
                 mask_t = _run_native_sam3_track(
@@ -2909,6 +2918,10 @@ if PromptServer is not None and web is not None:
                 _send_track_progress(node_id, stage_txt, val)
 
             def _do_track():
+                with torch.inference_mode():
+                    return _do_track_inner()
+
+            def _do_track_inner():
                 _emit("SAM 3.1: Loading video...", 0.06)
                 f_frames, v_fps, o_w, o_h = _read_video_frames(video_path)
                 tot = f_frames.shape[0]
@@ -3034,6 +3047,10 @@ if PromptServer is not None and web is not None:
                 _send_track_progress(node_id, stage_txt, val)
 
             def _do_manual_track():
+                with torch.inference_mode():
+                    return _do_manual_track_inner()
+
+            def _do_manual_track_inner():
                 _emit("Edit Mask: Loading video...", 0.05)
                 f_frames, v_fps, o_w, o_h = _read_video_frames(video_path)
                 tot = f_frames.shape[0]
