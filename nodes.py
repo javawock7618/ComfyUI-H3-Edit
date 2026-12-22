@@ -175,6 +175,52 @@ def _inject_ref_images_into_r2v_kwargs(r2v_kwargs: dict, param_names: set, ref_i
     return injected
 
 
+def _u8_frames_to_f32_tensor(frames_u8, chunk_size: int = 64, release_list: bool = False) -> torch.Tensor:
+    """Stream-convert a list/array of uint8 RGB [H, W, 3] frames into a single float32 [N, H, W, 3] tensor
+    in 64-frame chunks using in-place scaling (avoids 3-4x RAM spikes from np.stack().astype(f32) / 255.0)."""
+    n = len(frames_u8)
+    if n <= 0:
+        return torch.empty((0, 0, 0, 3), dtype=torch.float32)
+    h, w = int(frames_u8[0].shape[0]), int(frames_u8[0].shape[1])
+    out = torch.empty((n, h, w, 3), dtype=torch.float32)
+    step = max(1, int(chunk_size))
+    is_list = isinstance(frames_u8, list)
+    with torch.inference_mode():
+        for pos in range(0, n, step):
+            end = min(n, pos + step)
+            chunk_np = np.stack(frames_u8[pos:end], axis=0) if is_list else np.ascontiguousarray(frames_u8[pos:end])
+            if release_list and is_list:
+                for k in range(pos, end):
+                    frames_u8[k] = None
+            sub = torch.from_numpy(chunk_np).to(dtype=torch.float32)
+            sub.mul_(1.0 / 255.0)
+            out[pos:end].copy_(sub)
+            del sub, chunk_np
+    if release_list and is_list:
+        frames_u8.clear()
+    return out
+
+
+def _u8_masks_to_f32_tensor(masks_u8, chunk_size: int = 64) -> torch.Tensor:
+    """Stream-convert a list/array of uint8 [H, W] masks into float32 [N, H, W] in 64-frame chunks."""
+    n = len(masks_u8)
+    if n <= 0:
+        return torch.empty((0, 0, 0), dtype=torch.float32)
+    h, w = int(masks_u8[0].shape[0]), int(masks_u8[0].shape[1])
+    out = torch.empty((n, h, w), dtype=torch.float32)
+    step = max(1, int(chunk_size))
+    is_list = isinstance(masks_u8, list)
+    with torch.inference_mode():
+        for pos in range(0, n, step):
+            end = min(n, pos + step)
+            chunk_np = np.stack(masks_u8[pos:end], axis=0) if is_list else np.ascontiguousarray(masks_u8[pos:end])
+            sub = torch.from_numpy(chunk_np).to(dtype=torch.float32)
+            sub.mul_(1.0 / 255.0)
+            out[pos:end].copy_(sub)
+            del sub, chunk_np
+    return out
+
+
 def _read_video_frames(video_path: str, max_frames: int = 0):
     if not video_path or not os.path.isfile(video_path):
         raise FileNotFoundError(f"Video file not found: {video_path}")
@@ -230,9 +276,9 @@ def _read_video_frames(video_path: str, max_frames: int = 0):
     if not frames:
         raise RuntimeError(f"Video contains 0 readable frames: {video_path}")
 
-    arr = np.stack(frames, axis=0).astype(np.float32) / 255.0
-    h, w = arr.shape[1], arr.shape[2]
-    return torch.from_numpy(arr), float(fps), int(w), int(h)
+    out_tensor = _u8_frames_to_f32_tensor(frames, chunk_size=64, release_list=True)
+    h, w = int(out_tensor.shape[1]), int(out_tensor.shape[2])
+    return out_tensor, float(fps), w, h
 
 
 def _read_single_frame_at_time(video_path: str, time_sec: float):
@@ -1050,6 +1096,7 @@ def _track_manual_mask_camera_motion(
         grays.append(g)
         if (i + 1) % prep_step == 0 or i == f_count - 1:
             _emit_cb(f"Preparing frames ({i + 1}/{f_count})...", 0.20 * ((i + 1) / float(f_count)))
+    del frames_np
 
     H_cum = [None] * f_count
     H_cum[ref_i] = np.eye(3, dtype=np.float64)
@@ -1244,6 +1291,44 @@ def _strip_existing_context_wrappers(model):
     except Exception:
         pass
     return m
+
+
+def _get_total_vram_gb() -> float:
+    """Return total dedicated VRAM in GiB for the active CUDA device (0.0 if unavailable)."""
+    try:
+        if torch.cuda.is_available():
+            dev = comfy.model_management.get_torch_device()
+            props = torch.cuda.get_device_properties(dev)
+            return float(props.total_memory) / float(1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _calc_pass2_safe_context_length(context_length: int, target_w: int, target_h: int) -> int:
+    """Cap Pass 2 context_length on <=25GB GPUs (including 16GB and 24GB RTX 3090/4090)
+    at high resolution (>=1.2MP) to prevent spilling into slow shared system GPU memory."""
+    req_len = _snap_h3_frames(max(22, int(context_length)))
+    vram_gb = _get_total_vram_gb()
+    if vram_gb <= 0.0 or vram_gb > 25.0:
+        return req_len
+    mp = (float(target_w) * float(target_h)) / 1_000_000.0
+    if vram_gb <= 18.0:
+        if mp >= 1.80:
+            cap = 73
+        elif mp >= 1.20:
+            cap = 90
+        else:
+            return req_len
+    else:
+        # 24GB class (e.g. RTX 3090 / 4090)
+        if mp >= 1.80:
+            cap = 90
+        elif mp >= 1.20:
+            cap = 107
+        else:
+            return req_len
+    return min(req_len, cap)
 
 
 def _apply_native_context_windows(model, enabled: bool, context_length: int, context_overlap: int, fuse_method: str, freenoise: bool):
@@ -2340,7 +2425,7 @@ class ComfyUIH3Edit:
                 and cached.get("prompt") == prompt_clean
                 and abs(_safe_float(cached.get("threshold", 0.50), 0.50) - _safe_float(sam3_threshold, 0.50)) < 1e-4
             ):
-                raw_mask_seg = torch.from_numpy(np.stack(cached["masks_u8"], axis=0).astype(np.float32) / 255.0)
+                raw_mask_seg = _u8_masks_to_f32_tensor(cached["masks_u8"], chunk_size=64)
                 has_sam_mask = True
                 print(f"{LOG_PREFIX} SAM 3.1 track cache hit: id={track_id}, {seg_len}f")
             elif prompt_clean:
@@ -2387,8 +2472,8 @@ class ComfyUIH3Edit:
                         and m_cached.get("ref_idx") == ref_rel_idx
                         and m_cached.get("mask_hash") == m_hash
                     ):
-                        mv = torch.from_numpy(np.stack(m_cached["val_u8"], axis=0).astype(np.float32) / 255.0)
-                        ma = torch.from_numpy(np.stack(m_cached["alpha_u8"], axis=0).astype(np.float32) / 255.0)
+                        mv = _u8_masks_to_f32_tensor(m_cached["val_u8"], chunk_size=64)
+                        ma = _u8_masks_to_f32_tensor(m_cached["alpha_u8"], chunk_size=64)
                         print(f"{LOG_PREFIX} Manual mask camera track cache hit: ref_rel=#{ref_rel_idx}, {seg_len}f")
                     else:
                         _send_progress(unique_id, "Tracking manual mask (camera motion)...", 0.17)
@@ -2592,19 +2677,29 @@ class ComfyUIH3Edit:
                 _release_cloned_patcher(work_model_cw, model)
                 work_model_cw = None
 
+            # Release Pass 1 draft tensors before Pass 2 to reduce peak RAM
+            draft_video = draft_mask = None
+            gc.collect()
+
             # 6. Pass 2 Latent Upscale (clean base model without Edit LoRA + MiniMaxH3ReferenceToVideo refs + auto shift_video clamp <= 5.0)
             need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
             if need_upscale and latent_upscale_model is not None:
                 _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
-                # Decode Pass 1 draft video BEFORE discarding Pass 1 latent so Pass 2 MiniMaxH3ReferenceToVideo
-                # can anchor identity/face/lighting via ref_video_0 (matches native MiniMax-H3 R2V Sampler).
-                p1_ref_video = None
-                if float(upscale_denoise) > 1e-4:
+                # Use lightweight still image anchor for Pass 2 instead of full-clip ref_video_0
+                # (passing all Pass 1 video frames as ref_video_0 doubles 3D attention tokens and spills 16GB VRAM into shared RAM).
+                p2_anchor_refs = list(ref_images) if ref_images else []
+                if float(upscale_denoise) > 1e-4 and not p2_anchor_refs:
                     try:
-                        p1_ref_video = _decode_video_latent(vae_video, video_latent)
+                        # Decode only the middle latent slice (1 temporal token) for a lightweight 1-frame identity anchor
+                        v_s = video_latent["samples"]
+                        if isinstance(v_s, torch.Tensor) and v_s.ndim == 5 and v_s.shape[2] > 0:
+                            mid_t = int(v_s.shape[2]) // 2
+                            mid_dec = _decode_video_latent(vae_video, {"samples": v_s[:, :, mid_t : mid_t + 1, :, :]})
+                            if isinstance(mid_dec, torch.Tensor) and mid_dec.shape[0] > 0:
+                                p2_anchor_refs = [mid_dec[mid_dec.shape[0] // 2 : mid_dec.shape[0] // 2 + 1].clone()]
+                            del mid_dec
                     except Exception as e:
-                        print(f"{LOG_PREFIX} Pass 2 ref_video_0 decode warning: {e}")
-                        p1_ref_video = None
+                        print(f"{LOG_PREFIX} Pass 2 mid-frame anchor decode skipped: {e}")
 
                 up_video_latent = _upscale_video_latent(
                     video_latent,
@@ -2613,11 +2708,13 @@ class ComfyUIH3Edit:
                     target_w=target_up_w,
                     target_h=target_up_h,
                 )
+                # Free Pass 1 video_latent immediately after upscaling
+                video_latent = None
                 if float(upscale_denoise) <= 1e-4:
                     print(f"{LOG_PREFIX} Pass 2 refine bypassed (upscale_denoise={float(upscale_denoise):.2f}): using upscaled latent directly.")
                     video_latent = up_video_latent
                     up_video_latent = None
-                    p1_ref_video = None
+                    p2_anchor_refs = []
                 else:
                     p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
                     up_video_latent = None
@@ -2643,11 +2740,19 @@ class ComfyUIH3Edit:
                                 f"(denoise={float(upscale_denoise):.2f}): {orig_sh2:.1f} -> {applied_sh2:.1f}"
                             )
 
+                    p2_ctx_len = _calc_pass2_safe_context_length(int(context_length), target_up_w, target_up_h)
+                    p2_ctx_ov = min(int(context_overlap), max(5, p2_ctx_len - 17))
+                    if bool(enable_context_windows) and p2_ctx_len < _snap_h3_frames(max(22, int(context_length))):
+                        print(
+                            f"{LOG_PREFIX} Pass 2 VRAM guard: capped context_length "
+                            f"{int(context_length)} -> {p2_ctx_len}f (overlap={p2_ctx_ov}f) for {target_up_w}x{target_up_h}"
+                        )
+
                     p2_model = _apply_native_context_windows(
                         p2_base,
                         enabled=bool(enable_context_windows),
-                        context_length=int(context_length),
-                        context_overlap=int(context_overlap),
+                        context_length=p2_ctx_len,
+                        context_overlap=p2_ctx_ov,
                         fuse_method=context_fuse_method,
                         freenoise=bool(context_freenoise),
                     )
@@ -2668,11 +2773,12 @@ class ComfyUIH3Edit:
                         target_w=target_up_w,
                         target_h=target_up_h,
                         target_len=int(target_gen_len),
-                        p1_ref_video=p1_ref_video,
-                        ref_images=ref_images,
+                        p1_ref_video=None,
+                        ref_images=p2_anchor_refs,
                     )
-                    # Release Pass 1 decoded reference frames immediately after conditioning is built
-                    p1_ref_video = None
+                    p2_anchor_refs = []
+                    gc.collect()
+                    comfy.model_management.soft_empty_cache()
                     print(
                         f"{LOG_PREFIX} Pass 2 refine: base model "
                         f"({'Edit LoRA detached' if vfx_lora_applied else 'no LoRA'}), "
@@ -2711,15 +2817,25 @@ class ComfyUIH3Edit:
             work_clip = None
             gc.collect()
 
+        # Release padded input & proc_mask_gen before VAE decode
+        gen_frames_input = None
+        proc_mask_gen = None
+        gc.collect()
+
         # 7. Decode & Restore Exact Original Size
         _send_progress(unique_id, "VAE decoding...", 0.82)
         edited_gen = _decode_video_latent(vae_video, video_latent)
-        edited_seg = edited_gen[:seg_len]
+        video_latent = None
+        if edited_gen.shape[1] != orig_h or edited_gen.shape[2] != orig_w:
+            edited_seg = _resize_images(edited_gen[:seg_len], orig_w, orig_h)
+        elif edited_gen.shape[0] > seg_len:
+            edited_seg = edited_gen[:seg_len].clone()
+        else:
+            edited_seg = edited_gen
+        del edited_gen
         if edited_seg.shape[0] < seg_len and edited_seg.shape[0] > 0:
             pad_tail = edited_seg[-1:].repeat(seg_len - edited_seg.shape[0], 1, 1, 1)
             edited_seg = torch.cat([edited_seg, pad_tail], dim=0)
-        if edited_seg.shape[1] != orig_h or edited_seg.shape[2] != orig_w:
-            edited_seg = _resize_images(edited_seg, orig_w, orig_h)
 
         # 8. Deflicker
         if enable_deflicker and optical_flow_model is not None:
@@ -2781,29 +2897,38 @@ class ComfyUIH3Edit:
                     f"active on {active_frames}/{seg_len} frames ({gate_info})"
                 )
 
-        # 9. Mask Post Composite
+        # 9. Mask Post Composite (64-frame chunked in-place lerp to avoid 3x float32 RAM spike)
         if has_any_mask and mask_apply_mode in ("post_composite", "both"):
-            m4 = composite_mask_seg.unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
-            seg_ref = seg_orig.to(device=edited_seg.device, dtype=edited_seg.dtype)
-            edited_seg = (edited_seg * m4 + seg_ref * (1.0 - m4)).clamp(0.0, 1.0)
+            edited_seg = edited_seg.clone() if not edited_seg.is_contiguous() else edited_seg
+            with torch.inference_mode():
+                for c_pos in range(0, seg_len, 64):
+                    c_end = min(seg_len, c_pos + 64)
+                    m4_c = composite_mask_seg[c_pos:c_end].unsqueeze(-1).to(device=edited_seg.device, dtype=edited_seg.dtype)
+                    ref_c = seg_orig[c_pos:c_end].to(device=edited_seg.device, dtype=edited_seg.dtype)
+                    dst_c = edited_seg[c_pos:c_end]
+                    torch.lerp(ref_c, dst_c, m4_c, out=dst_c)
+                    dst_c.clamp_(0.0, 1.0)
+                    del m4_c, ref_c
 
-        # 10. Splice Back
+        # 10. Splice Back (in-place into full_frames to avoid allocating a second full-video float32 tensor)
         _send_progress(unique_id, "Compositing & splicing...", 0.95)
+        seg_orig = None
         if output_scope == "splice_full_video":
-            parts = []
-            if start_idx > 0:
-                parts.append(full_frames[:start_idx])
-            parts.append(edited_seg)
-            if end_idx < total_frames:
-                parts.append(full_frames[end_idx:])
-            final_images = torch.cat(parts, dim=0)
+            if start_idx == 0 and end_idx == total_frames:
+                final_images = edited_seg
+                del full_frames
+            else:
+                full_frames[start_idx:end_idx].copy_(edited_seg)
+                final_images = full_frames
 
             full_mask = torch.zeros((total_frames, orig_h, orig_w), dtype=torch.float32)
-            full_mask[start_idx:end_idx] = composite_mask_seg
+            full_mask[start_idx:end_idx].copy_(composite_mask_seg)
             final_mask = full_mask
         else:
             final_images = edited_seg
             final_mask = composite_mask_seg
+            del full_frames
+        gc.collect()
 
         # 11. Audio
         final_audio = None
@@ -2938,6 +3063,8 @@ if PromptServer is not None and web is not None:
                 )
                 _emit("SAM 3.1: Preparing masks...", 0.78)
                 m_u8 = [(m_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(m_t.shape[0])]
+                del f_frames, seg, m_t
+                gc.collect()
 
                 preview_w = min(o_w, 480)
                 preview_h = max(16, int(round(o_h * (preview_w / float(max(1, o_w))))))
@@ -3077,6 +3204,8 @@ if PromptServer is not None and web is not None:
                 )
                 val_u8 = [(val_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
                 alpha_u8 = [(alpha_bhw[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(seg_len)]
+                del f_frames, seg, val_bhw, alpha_bhw
+                gc.collect()
 
                 preview_w = min(o_w, 480)
                 preview_h = max(16, int(round(o_h * (preview_w / float(max(1, o_w))))))

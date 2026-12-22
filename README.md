@@ -183,6 +183,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.11**
+  - Fixed Pass 2 (`Latent Upscale`) VRAM spillover and slowdowns by cleanly unloading temporary cloned `ModelPatcher` instances (`_release_cloned_patcher`) and freeing Pass 1 latents/conditionings before Pass 2 sampling.
+  - Eliminated full-video `float32` memory spikes via pre-allocated `torch.empty` buffers, in-place scaling/splicing, zero-copy full-range passthrough, and explicit `del` + `gc.collect()` at phase boundaries.
 - **v0.2.10**
   - Fixed `RuntimeError: Inference tensors do not track version counter` when running SAM 3.1 `🎯 Preview` (`/h3_edit/sam3_preview`) or `🎬 Track` (`/h3_edit/sam3_track`) from HTTP worker threads after a Queue run: wrapped `_load_sam3_checkpoint()`, `_run_native_sam3_track()`, and HTTP preview/track workers in `torch.inference_mode()`, returning clean non-inference CPU mask tensors.
 - **v0.2.9**

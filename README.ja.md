@@ -182,6 +182,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.11**
+  - 一時クローン `ModelPatcher` のクリーン解放（`_release_cloned_patcher`）および Pass 2（Latent Upscale）直前の Pass 1 中間 Latent・Conditioning 早期解放を追加し、共有 GPU メモリへの VRAM 溢れによる速度低下とフル GC ストールを解消。
+  - 事前確保 `torch.empty` バッファ＋インプレース演算＋全範囲指定時のゼロコピー出力、およびフェーズ境界での明示的 `del` + `gc.collect()` により長尺動画処理時のピーク RAM を大幅削減。
 - **v0.2.10**
   - キュー実行後に HTTP ワーカースレッドから SAM 3.1 の `🎯 Preview`（`/h3_edit/sam3_preview`）や `🎬 Track`（`/h3_edit/sam3_track`）を実行した際に `RuntimeError: Inference tensors do not track version counter` が発生する不具合を修正：`_load_sam3_checkpoint()`、`_run_native_sam3_track()`、および HTTP プレビュー／トラックワーカーを `torch.inference_mode()` で保護し、戻り値を通常の非 Inference CPU テンソルへ変換して返すように改善。
 - **v0.2.9**
