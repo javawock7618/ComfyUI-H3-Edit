@@ -182,6 +182,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.12**
+  - **Pass 2（Latent Upscale）を 2〜3 倍高速化**：Pass 1 開始前（CLIP が VRAM に常駐している間）に Pass 2 用クリーン Conditioning（`minimax_refs` 除外・CPU 退避）を事前構築するよう変更し、Pass 1 → Pass 2 間の Qwen3-VL（CLIP）再ロードと MiniMax-H3 追い出しを完全解消。
+  - Pass 2 の分割方式を `ComfyUI-H3-Context-Chain` と同じ逐次 **Chained Context Windows（`_sample_pass2_chained_ccw`）** へ刷新し、`cfg == 1.0` 時の `BasicGuider` + `SamplerCustomAdvanced` 高速パスを追加。
 - **v0.2.11**
   - 一時クローン `ModelPatcher` のクリーン解放（`_release_cloned_patcher`）および Pass 2（Latent Upscale）直前の Pass 1 中間 Latent・Conditioning 早期解放を追加し、共有 GPU メモリへの VRAM 溢れによる速度低下とフル GC ストールを解消。
   - 事前確保 `torch.empty` バッファ＋インプレース演算＋全範囲指定時のゼロコピー出力、およびフェーズ境界での明示的 `del` + `gc.collect()` により長尺動画処理時のピーク RAM を大幅削減。

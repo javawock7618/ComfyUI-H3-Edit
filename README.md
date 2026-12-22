@@ -183,6 +183,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.12**
+  - **2–3× faster Pass 2 (`Latent Upscale`)**: Pre-built Pass 2 clean conditioning (with `minimax_refs` stripped and CPU-offloaded) while CLIP is warm before Pass 1, eliminating Qwen3-VL CLIP reload and MiniMax-H3 VRAM eviction between Pass 1 and Pass 2.
+  - Switched Pass 2 context splitting to sequential **Chained Context Windows (`_sample_pass2_chained_ccw`)** matching `ComfyUI-H3-Context-Chain`, and added a `BasicGuider` + `SamplerCustomAdvanced` fast path when `cfg == 1.0`.
 - **v0.2.11**
   - Fixed Pass 2 (`Latent Upscale`) VRAM spillover and slowdowns by cleanly unloading temporary cloned `ModelPatcher` instances (`_release_cloned_patcher`) and freeing Pass 1 latents/conditionings before Pass 2 sampling.
   - Eliminated full-video `float32` memory spikes via pre-allocated `torch.empty` buffers, in-place scaling/splicing, zero-copy full-range passthrough, and explicit `del` + `gc.collect()` at phase boundaries.

@@ -1889,7 +1889,73 @@ def _build_h3_pass2_conditioning(
     return pos, neg, used_refs
 
 
+def _strip_minimax_refs(cond_list):
+    """Return a shallow copy of CONDITIONING with 'minimax_refs' removed for fast, low-VRAM Pass 2."""
+    if not isinstance(cond_list, (list, tuple)):
+        return cond_list
+    out = []
+    for item in cond_list:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], dict):
+            new_d = {k: v for k, v in item[1].items() if k != "minimax_refs"}
+            out.append([item[0], new_d])
+        else:
+            out.append(item)
+    return out
+
+
+def _move_cond_to_cpu(cond_list):
+    """Detach and move conditioning tensors to CPU so cached Pass 2 cond never pins GPU VRAM."""
+    if not isinstance(cond_list, (list, tuple)):
+        return cond_list
+    out = []
+    for item in cond_list:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            t0 = item[0].detach().to("cpu") if isinstance(item[0], torch.Tensor) else item[0]
+            d = item[1]
+            if isinstance(d, dict):
+                nd = {}
+                for k, v in d.items():
+                    nd[k] = v.detach().to("cpu") if isinstance(v, torch.Tensor) else v
+                out.append([t0, nd])
+            else:
+                out.append([t0, d])
+        else:
+            out.append(item)
+    return out
+
+
 def _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise=1.0):
+    """Sample latent; uses BasicGuider + SamplerCustomAdvanced when cfg ~= 1.0 (faster, skips negative pass)."""
+    if abs(float(cfg) - 1.0) <= 1e-4:
+        try:
+            _, noise_cls = _find_node_class(["RandomNoise"])
+            _, guider_cls = _find_node_class(["BasicGuider"])
+            _, samp_cls = _find_node_class(["KSamplerSelect"])
+            _, sched_cls = _find_node_class(["BasicScheduler"])
+            _, adv_cls = _find_node_class(["SamplerCustomAdvanced"])
+            if all(c is not None for c in (noise_cls, guider_cls, samp_cls, sched_cls, adv_cls)):
+                noise = _call_comfy_node(noise_cls, noise_seed=int(seed))[0]
+                guider = _call_comfy_node(guider_cls, model=model, conditioning=positive)[0]
+                sampler = _call_comfy_node(samp_cls, sampler_name=str(sampler_name))[0]
+                sigmas = _call_comfy_node(
+                    sched_cls,
+                    model=model,
+                    scheduler=str(scheduler),
+                    steps=int(steps),
+                    denoise=float(denoise),
+                )[0]
+                out = _call_comfy_node(
+                    adv_cls,
+                    noise=noise,
+                    guider=guider,
+                    sampler=sampler,
+                    sigmas=sigmas,
+                    latent_image=latent,
+                )
+                return out[0]
+        except Exception as e:
+            print(f"{LOG_PREFIX} BasicGuider fast path fallback to common_ksampler: {e}")
+
     res = comfy_nodes.common_ksampler(
         model,
         int(seed),
@@ -1903,6 +1969,159 @@ def _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, n
         denoise=float(denoise),
     )
     return res[0]
+
+
+def _sample_pass2_chained_ccw(
+    model,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler_name: str,
+    scheduler: str,
+    positive,
+    negative,
+    latent: dict,
+    denoise: float,
+    context_length: int,
+    context_overlap: int,
+    unique_id=None,
+):
+    """Sequential Chained Context Windows (chained-ccw) for Pass 2 Latent Upscale.
+    Matches ComfyUI-H3-Context-Chain: processes 1 window at a time with CPU-offloaded assembly
+    so 16GB/24GB GPUs stay inside dedicated VRAM without spilling to shared system memory."""
+    raw_samples = latent["samples"]
+    is_av = isinstance(raw_samples, comfy.nested_tensor.NestedTensor) or bool(getattr(raw_samples, "is_nested", False))
+    if is_av:
+        full_v, full_a = raw_samples.unbind()
+    else:
+        full_v, full_a = raw_samples, None
+
+    if not isinstance(full_v, torch.Tensor) or full_v.ndim != 5:
+        return _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise)
+
+    total_lat = int(full_v.shape[2])
+    total_aud = int(full_a.shape[-1]) if isinstance(full_a, torch.Tensor) else 0
+    k_blocks = max(0, (total_lat - 2) // 5)
+    est_frames = k_blocks * 17 + 5
+
+    aligned_len = _snap_h3_frames(max(22, int(context_length)))
+    aligned_ov = min(_snap_h3_frames(max(5, int(context_overlap))), max(5, aligned_len - 17))
+    ctx_len_lat = _h3_video_latent_t(aligned_len)
+    ctx_ov_lat = max(0, min(_h3_video_latent_t(aligned_ov), ctx_len_lat - 5))
+
+    if total_lat <= ctx_len_lat:
+        return _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise)
+
+    delta = max(1, ctx_len_lat - ctx_ov_lat)
+    windows = []
+    for s_idx in range(0, total_lat, delta):
+        e_idx = s_idx + ctx_len_lat
+        if e_idx >= total_lat:
+            final_s = max(0, s_idx - (e_idx - total_lat))
+            windows.append((final_s, min(total_lat, final_s + ctx_len_lat)))
+            break
+        windows.append((s_idx, e_idx))
+
+    num_windows = len(windows)
+    print(
+        f"{LOG_PREFIX} Pass 2 Chained CCW: {num_windows} windows "
+        f"(total={est_frames}f/{total_lat}lat, win={aligned_len}f/{ctx_len_lat}lat, ov={aligned_ov}f/{ctx_ov_lat}lat)"
+    )
+
+    in_nm = latent.get("noise_mask")
+    in_v_mask = None
+    if in_nm is not None:
+        if isinstance(in_nm, comfy.nested_tensor.NestedTensor) or bool(getattr(in_nm, "is_nested", False)):
+            nm_mems = list(in_nm.unbind())
+            in_v_mask = nm_mems[0] if len(nm_mems) >= 1 else None
+        elif isinstance(in_nm, torch.Tensor):
+            in_v_mask = in_nm
+
+    out_v = full_v.detach().to("cpu", copy=True)
+    out_a = full_a.detach().to("cpu", copy=True) if isinstance(full_a, torch.Tensor) else None
+    dev = comfy.model_management.intermediate_device()
+
+    prev_e_lat = 0
+    for wi, (s_lat, e_lat) in enumerate(windows):
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        _send_progress(unique_id, f"Pass 2 CCW W{wi + 1}/{num_windows}...", 0.70 + 0.10 * (wi / float(max(1, num_windows))))
+
+        s_frame = (s_lat // 5) * 17
+        e_frame = max(0, (e_lat - 2) // 5) * 17 + 5
+        if is_av and total_aud > 0:
+            s_aud = min(total_aud, max(0, int(round(s_frame * 40.0 / 24.0))))
+            e_aud = total_aud if e_lat >= total_lat else min(total_aud, max(s_aud + 1, int(round(e_frame * 40.0 / 24.0))))
+        else:
+            s_aud, e_aud = 0, 0
+
+        win_v = full_v[:, :, s_lat:e_lat].detach().to(dev, copy=True)
+        win_a = full_a[:, :, :, s_aud:e_aud].detach().to(dev, copy=True) if (is_av and isinstance(full_a, torch.Tensor)) else None
+
+        ov_lat = max(0, prev_e_lat - s_lat) if wi > 0 else 0
+        if wi > 0 and ov_lat > 0:
+            win_v[:, :, :ov_lat] = out_v[:, :, s_lat:prev_e_lat].to(device=dev, dtype=win_v.dtype)
+
+        win_nm = None
+        if (wi > 0 and ov_lat > 0) or (in_v_mask is not None):
+            if isinstance(in_v_mask, torch.Tensor) and in_v_mask.ndim >= 3 and in_v_mask.shape[2] >= e_lat:
+                v_m = in_v_mask[:, :, s_lat:e_lat].detach().to(device=dev, dtype=win_v.dtype, copy=True)
+                if tuple(v_m.shape) != tuple(win_v.shape):
+                    v_m = torch.broadcast_to(v_m, win_v.shape).contiguous().clone()
+            else:
+                v_m = torch.ones_like(win_v)
+            if wi > 0 and ov_lat > 0:
+                v_m[:, :, :ov_lat] = 0.0
+            if is_av and win_a is not None:
+                a_m = torch.zeros_like(win_a)
+                win_nm = comfy.nested_tensor.NestedTensor((v_m, a_m))
+            else:
+                win_nm = v_m
+
+        win_lat = {
+            "samples": comfy.nested_tensor.NestedTensor((win_v, win_a)) if (is_av and win_a is not None) else win_v
+        }
+        if win_nm is not None:
+            win_lat["noise_mask"] = win_nm
+
+        res_lat = _sample_latent(
+            model,
+            seed=int(seed) + wi,
+            steps=int(steps),
+            cfg=float(cfg),
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            positive=positive,
+            negative=negative,
+            latent=win_lat,
+            denoise=float(denoise),
+        )
+        res_s = res_lat["samples"]
+        res_v = res_s.unbind()[0] if (isinstance(res_s, comfy.nested_tensor.NestedTensor) or bool(getattr(res_s, "is_nested", False))) else res_s
+        res_v_cpu = res_v.detach().to("cpu")
+
+        if wi == 0:
+            v_len = min(e_lat - s_lat, int(res_v_cpu.shape[2]))
+            if v_len > 0:
+                out_v[:, :, s_lat : s_lat + v_len] = res_v_cpu[:, :, :v_len]
+        else:
+            v_new = min(e_lat - prev_e_lat, max(0, int(res_v_cpu.shape[2]) - ov_lat))
+            if v_new > 0:
+                out_v[:, :, prev_e_lat : prev_e_lat + v_new] = res_v_cpu[:, :, ov_lat : ov_lat + v_new]
+
+        prev_e_lat = e_lat
+        del res_lat, res_s, res_v, res_v_cpu, win_lat, win_v, win_a, win_nm
+        try:
+            d_gpu = comfy.model_management.get_torch_device()
+            if getattr(d_gpu, "type", "") == "cuda" and comfy.model_management.get_free_memory(d_gpu) < int(2.5 * (1024 ** 3)):
+                comfy.model_management.soft_empty_cache()
+        except Exception:
+            pass
+
+    out_samples = comfy.nested_tensor.NestedTensor((out_v, out_a)) if (is_av and out_a is not None) else out_v
+    out_dict = dict(latent)
+    out_dict["samples"] = out_samples
+    out_dict.pop("noise_mask", None)
+    return out_dict
 
 
 def _sample_refvideo_windowed(
@@ -2550,10 +2769,7 @@ class ComfyUIH3Edit:
             else:
                 final_prompt = clean_prompt
 
-            positive_base = _encode_prompt(work_clip, final_prompt)
-            negative_base = _encode_prompt(work_clip, "")
-
-            # 3. Draft & Target Resolution
+            # 3. Draft & Target Resolution (computed before conditioning so Pass 2 cond can be pre-built while CLIP is warm)
             target_up_w = _snap_dim(orig_w, 32)
             target_up_h = _snap_dim(orig_h, 32)
 
@@ -2565,6 +2781,36 @@ class ComfyUIH3Edit:
 
             draft_w = _snap_dim(int(round(orig_w * scale_factor)), 32)
             draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
+
+            need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
+            need_cfg_neg = abs(float(cfg) - 1.0) > 1e-4
+
+            positive_base = _encode_prompt(work_clip, final_prompt)
+            negative_base = _encode_prompt(work_clip, "") if need_cfg_neg else []
+
+            # Pre-build Pass 2 clean conditioning NOW while Qwen3-VL CLIP is already warm in VRAM
+            # (eliminates 14.6GB CLIP reload & 11GB MiniMax-H3 eviction between Pass 1 and Pass 2)
+            pos_p2_pre = None
+            neg_p2_pre = []
+            if need_upscale and latent_upscale_model is not None and float(upscale_denoise) > 1e-4:
+                p2_pos_fb = None if (vfx_lora_applied or clean_prompt != final_prompt) else positive_base
+                p2_neg_fb = negative_base if (need_cfg_neg and not vfx_lora_applied and clean_prompt == final_prompt) else []
+                _p2_pos_raw, _p2_neg_raw, _ = _build_h3_pass2_conditioning(
+                    clip=clip,
+                    prompt_text=clean_prompt,
+                    positive_fallback=p2_pos_fb,
+                    negative_fallback=p2_neg_fb,
+                    vae_video=vae_video,
+                    vae_audio=vae_audio,
+                    target_w=target_up_w,
+                    target_h=target_up_h,
+                    target_len=int(target_gen_len),
+                    p1_ref_video=None,
+                    ref_images=None,
+                )
+                pos_p2_pre = _move_cond_to_cpu(_strip_minimax_refs(_p2_pos_raw))
+                neg_p2_pre = _move_cond_to_cpu(_p2_neg_raw) if need_cfg_neg else []
+                del _p2_pos_raw, _p2_neg_raw
 
             draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
             draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if (mask_apply_mode != "off" and has_any_mask) else None
@@ -2681,25 +2927,9 @@ class ComfyUIH3Edit:
             draft_video = draft_mask = None
             gc.collect()
 
-            # 6. Pass 2 Latent Upscale (clean base model without Edit LoRA + MiniMaxH3ReferenceToVideo refs + auto shift_video clamp <= 5.0)
-            need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
+            # 6. Pass 2 Latent Upscale (zero CLIP reload, refs stripped like Context-Chain, sequential chained-ccw)
             if need_upscale and latent_upscale_model is not None:
                 _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
-                # Use lightweight still image anchor for Pass 2 instead of full-clip ref_video_0
-                # (passing all Pass 1 video frames as ref_video_0 doubles 3D attention tokens and spills 16GB VRAM into shared RAM).
-                p2_anchor_refs = list(ref_images) if ref_images else []
-                if float(upscale_denoise) > 1e-4 and not p2_anchor_refs:
-                    try:
-                        # Decode only the middle latent slice (1 temporal token) for a lightweight 1-frame identity anchor
-                        v_s = video_latent["samples"]
-                        if isinstance(v_s, torch.Tensor) and v_s.ndim == 5 and v_s.shape[2] > 0:
-                            mid_t = int(v_s.shape[2]) // 2
-                            mid_dec = _decode_video_latent(vae_video, {"samples": v_s[:, :, mid_t : mid_t + 1, :, :]})
-                            if isinstance(mid_dec, torch.Tensor) and mid_dec.shape[0] > 0:
-                                p2_anchor_refs = [mid_dec[mid_dec.shape[0] // 2 : mid_dec.shape[0] // 2 + 1].clone()]
-                            del mid_dec
-                    except Exception as e:
-                        print(f"{LOG_PREFIX} Pass 2 mid-frame anchor decode skipped: {e}")
 
                 up_video_latent = _upscale_video_latent(
                     video_latent,
@@ -2714,7 +2944,6 @@ class ComfyUIH3Edit:
                     print(f"{LOG_PREFIX} Pass 2 refine bypassed (upscale_denoise={float(upscale_denoise):.2f}): using upscaled latent directly.")
                     video_latent = up_video_latent
                     up_video_latent = None
-                    p2_anchor_refs = []
                 else:
                     p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
                     up_video_latent = None
@@ -2740,64 +2969,57 @@ class ComfyUIH3Edit:
                                 f"(denoise={float(upscale_denoise):.2f}): {orig_sh2:.1f} -> {applied_sh2:.1f}"
                             )
 
-                    p2_ctx_len = _calc_pass2_safe_context_length(int(context_length), target_up_w, target_up_h)
-                    p2_ctx_ov = min(int(context_overlap), max(5, p2_ctx_len - 17))
-                    if bool(enable_context_windows) and p2_ctx_len < _snap_h3_frames(max(22, int(context_length))):
-                        print(
-                            f"{LOG_PREFIX} Pass 2 VRAM guard: capped context_length "
-                            f"{int(context_length)} -> {p2_ctx_len}f (overlap={p2_ctx_ov}f) for {target_up_w}x{target_up_h}"
-                        )
-
-                    p2_model = _apply_native_context_windows(
-                        p2_base,
-                        enabled=bool(enable_context_windows),
-                        context_length=p2_ctx_len,
-                        context_overlap=p2_ctx_ov,
-                        fuse_method=context_fuse_method,
-                        freenoise=bool(context_freenoise),
-                    )
+                    p2_model = _strip_existing_context_wrappers(p2_base)
                     if p2_model_shifted is not None:
                         if p2_model_shifted is not p2_model:
                             _release_cloned_patcher(p2_model_shifted, model)
                         p2_model_shifted = None
 
-                    p2_pos_fallback = None if (vfx_lora_applied or clean_prompt != final_prompt) else positive_base
-                    p2_neg_fallback = None if (vfx_lora_applied or clean_prompt != final_prompt) else negative_base
-                    pos_p2, neg_p2, p2_refs = _build_h3_pass2_conditioning(
-                        clip=clip,
-                        prompt_text=clean_prompt,
-                        positive_fallback=p2_pos_fallback,
-                        negative_fallback=p2_neg_fallback,
-                        vae_video=vae_video,
-                        vae_audio=vae_audio,
-                        target_w=target_up_w,
-                        target_h=target_up_h,
-                        target_len=int(target_gen_len),
-                        p1_ref_video=None,
-                        ref_images=p2_anchor_refs,
-                    )
-                    p2_anchor_refs = []
-                    gc.collect()
-                    comfy.model_management.soft_empty_cache()
+                    p2_ctx_len = _calc_pass2_safe_context_length(int(context_length), target_up_w, target_up_h)
+                    p2_ctx_ov = min(int(context_overlap), max(5, p2_ctx_len - 17))
+                    use_p2_ccw = bool(enable_context_windows) or (int(target_gen_len) > p2_ctx_len and p2_ctx_len < _snap_h3_frames(max(22, int(context_length))))
+
+                    pos_p2 = pos_p2_pre if pos_p2_pre is not None else _strip_minimax_refs(positive_base)
+                    neg_p2 = neg_p2_pre if need_cfg_neg else []
+                    pos_p2_pre = None
+                    neg_p2_pre = []
+
                     print(
-                        f"{LOG_PREFIX} Pass 2 refine: base model "
+                        f"{LOG_PREFIX} Pass 2 refine (fast): base model "
                         f"({'Edit LoRA detached' if vfx_lora_applied else 'no LoRA'}), "
-                        f"refs={p2_refs if p2_refs else 'none'}, "
+                        f"refs=stripped, ccw={'ON' if use_p2_ccw else 'OFF'} (len={p2_ctx_len}f/ov={p2_ctx_ov}f), "
                         f"noise_mask={'ON' if p2_noise_mask_applied else 'OFF'}"
                     )
 
-                    sampled_p2 = _sample_latent(
-                        p2_model,
-                        seed=int(noise_seed) + 1,
-                        steps=int(upscale_steps),
-                        cfg=float(cfg),
-                        sampler_name=sampler_name,
-                        scheduler=scheduler,
-                        positive=pos_p2,
-                        negative=neg_p2,
-                        latent=p2_latent_in,
-                        denoise=float(upscale_denoise),
-                    )
+                    if use_p2_ccw:
+                        sampled_p2 = _sample_pass2_chained_ccw(
+                            p2_model,
+                            seed=int(noise_seed) + 1,
+                            steps=int(upscale_steps),
+                            cfg=float(cfg),
+                            sampler_name=sampler_name,
+                            scheduler=scheduler,
+                            positive=pos_p2,
+                            negative=neg_p2,
+                            latent=p2_latent_in,
+                            denoise=float(upscale_denoise),
+                            context_length=p2_ctx_len,
+                            context_overlap=p2_ctx_ov,
+                            unique_id=unique_id,
+                        )
+                    else:
+                        sampled_p2 = _sample_latent(
+                            p2_model,
+                            seed=int(noise_seed) + 1,
+                            steps=int(upscale_steps),
+                            cfg=float(cfg),
+                            sampler_name=sampler_name,
+                            scheduler=scheduler,
+                            positive=pos_p2,
+                            negative=neg_p2,
+                            latent=p2_latent_in,
+                            denoise=float(upscale_denoise),
+                        )
                     p2_latent_in = pos_p2 = neg_p2 = None
                     # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
                     video_latent, _ = _separate_av_latent(sampled_p2)
