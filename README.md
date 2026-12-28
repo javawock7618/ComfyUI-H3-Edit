@@ -183,6 +183,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.13**
+  - **Proportional Overlap Scaling in Pass 2 VRAM Guard (`_calc_pass2_guard_overlap`)**: When the Pass 2 VRAM guard caps `context_length` on 16–24 GB GPUs at high resolution (e.g. `124f -> 90f` or `73f`), automatically scales `context_overlap` down to ~1/3 of the guarded window length on H3's `17k + 5` grid (`90f -> 22f`, `73f -> 22f`, `107f -> 39f`). Cuts 30s FHD Pass 2 from **14 → 11 windows** on 24 GB GPUs (**20 → 14 windows** on 16 GB GPUs).
+  - **Phase-Boundary Model Unload (`_unload_models_for_phase`)**: Unloads staged Qwen3-VL / VAE models after Pass 1 conditioning and unloads DiT before FHD VAE decoding to prevent Dynamic VRAM staging from spilling into shared GPU memory and system RAM.
 - **v0.2.12**
   - **2–3× faster Pass 2 (`Latent Upscale`)**: Pre-built Pass 2 clean conditioning (with `minimax_refs` stripped and CPU-offloaded) while CLIP is warm before Pass 1, eliminating Qwen3-VL CLIP reload and MiniMax-H3 VRAM eviction between Pass 1 and Pass 2.
   - Switched Pass 2 context splitting to sequential **Chained Context Windows (`_sample_pass2_chained_ccw`)** matching `ComfyUI-H3-Context-Chain`, and added a `BasicGuider` + `SamplerCustomAdvanced` fast path when `cfg == 1.0`.

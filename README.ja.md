@@ -182,6 +182,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.13**
+  - **Pass 2 VRAM ガード時の Overlap 自動連動縮小（`_calc_pass2_guard_overlap`）**：16〜24 GB GPU × 高解像度で Pass 2 の `context_length` が自動キャップされた際（例：`124f -> 90f` / `73f`）、H3 格子（`17k + 5`）上で `context_overlap` も実効ウィンドウ長の約 1/3 以下（`90f -> 22f` / `73f -> 22f` / `107f -> 39f`）へ自動縮小するよう修正しました。30 秒 FHD の Pass 2 ウィンドウ数が 24 GB GPU で **14 → 11 ウィンドウ**、16 GB GPU で **20 → 14 ウィンドウ** へ削減されます。
+  - **フェーズ境界のモデル解放（`_unload_models_for_phase`）**：Pass 1 コンディショニング完了後に Qwen3-VL / VAE を、FHD VAE デコード直前に DiT をそれぞれアンロードすることで、Dynamic VRAM ステージングによる共有 GPU メモリ張り付きやシステム RAM 逼迫を防ぎます。
 - **v0.2.12**
   - **Pass 2（Latent Upscale）を 2〜3 倍高速化**：Pass 1 開始前（CLIP が VRAM に常駐している間）に Pass 2 用クリーン Conditioning（`minimax_refs` 除外・CPU 退避）を事前構築するよう変更し、Pass 1 → Pass 2 間の Qwen3-VL（CLIP）再ロードと MiniMax-H3 追い出しを完全解消。
   - Pass 2 の分割方式を `ComfyUI-H3-Context-Chain` と同じ逐次 **Chained Context Windows（`_sample_pass2_chained_ccw`）** へ刷新し、`cfg == 1.0` 時の `BasicGuider` + `SamplerCustomAdvanced` 高速パスを追加。

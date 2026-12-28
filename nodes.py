@@ -1331,6 +1331,36 @@ def _calc_pass2_safe_context_length(context_length: int, target_w: int, target_h
     return min(req_len, cap)
 
 
+def _calc_pass2_guard_overlap(ctx_len_frames: int, orig_ov_frames: int) -> int:
+    """Compute a safe H3-grid overlap when Pass 2 VRAM guard shrinks window length.
+    Caps overlap to ~1/3 of ctx_len (e.g. 73f->22f, 90f->22f, 107f->39f, 124f->39f)
+    so stride stays >= 15-20 latents and prevents excessive window fragmentation."""
+    aligned_len = _snap_h3_frames(max(22, int(ctx_len_frames)))
+    k_len = max(1, (aligned_len - 5) // 17)
+    max_ov_k = max(1, k_len // 3)
+    if max_ov_k >= k_len:
+        max_ov_k = max(0, k_len - 1)
+    max_ov_frames = max_ov_k * 17 + 5
+    return min(_snap_h3_frames(max(5, int(orig_ov_frames))), max_ov_frames)
+
+
+def _unload_models_for_phase(phase_label: str):
+    """Unload staged models (e.g. Qwen3-VL after conditioning, or DiT before FHD VAE decode)
+    to prevent Dynamic VRAM staging from spilling into shared GPU memory / system RAM."""
+    try:
+        unload_fn = getattr(comfy.model_management, "unload_all_models", None)
+        if callable(unload_fn):
+            unload_fn()
+            print(f"{LOG_PREFIX} Unloaded staged models at phase boundary ({phase_label}).")
+    except Exception as e:
+        print(f"{LOG_PREFIX} Model unload skipped ({phase_label}): {e}")
+    gc.collect()
+    try:
+        comfy.model_management.soft_empty_cache()
+    except Exception:
+        pass
+
+
 def _apply_native_context_windows(model, enabled: bool, context_length: int, context_overlap: int, fuse_method: str, freenoise: bool):
     """Applies MiniMax-H3 native Context Windows (17k+5 -> 5k+2 latent_t, STATIC_STANDARD) — NOT CCW."""
     if not enabled:
@@ -2499,7 +2529,7 @@ class ComfyUIH3Edit:
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 30.0, "step": 0.1, "tooltip": "Classifier-Free Guidance scale (1.0 recommended for MiniMax-H3)."}),
                 "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Pass 1 denoise strength."}),
                 "noise_seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "tooltip": "Random seed for sampling."}),
-                "enable_context_windows": ("BOOLEAN", {"default": True, "tooltip": "Enable ComfyUI native Context Windows (STATIC_STANDARD, not CCW)."}),
+                "enable_context_windows": ("BOOLEAN", {"default": True, "tooltip": "Enable Context Windows (native STATIC_STANDARD for Pass 1; sequential chained-ccw for Pass 2 Refine)."}),
                 "context_length": ("INT", {"default": 124, "min": 22, "max": 257, "step": 17, "tooltip": "Native H3 context window length in frames (17k+5, default 124)."}),
                 "context_overlap": ("INT", {"default": 39, "min": 5, "max": 128, "step": 17, "tooltip": "Native H3 context window overlap in frames (17k+5, default 39)."}),
                 "context_fuse_method": (["pyramid", "overlap-linear", "flat"], {"default": "pyramid", "tooltip": "Overlap blending method for native Context Windows."}),
@@ -2884,8 +2914,9 @@ class ComfyUIH3Edit:
                     sam_mask_draft=draft_mask,
                     mask_apply_mode=mask_apply_mode,
                 )
-                # Release cloned CLIP as soon as conditioning is built
+                # Release cloned CLIP and unload staged Qwen3-VL / VAE before Pass 1 DiT loading
                 work_clip = None
+                _unload_models_for_phase("Conditioning -> Pass 1")
 
                 # 4. Native Context Windows
                 work_model_cw = _apply_native_context_windows(
@@ -2975,9 +3006,13 @@ class ComfyUIH3Edit:
                             _release_cloned_patcher(p2_model_shifted, model)
                         p2_model_shifted = None
 
+                    aligned_in_ctx_len = _snap_h3_frames(max(22, int(context_length)))
                     p2_ctx_len = _calc_pass2_safe_context_length(int(context_length), target_up_w, target_up_h)
-                    p2_ctx_ov = min(int(context_overlap), max(5, p2_ctx_len - 17))
-                    use_p2_ccw = bool(enable_context_windows) or (int(target_gen_len) > p2_ctx_len and p2_ctx_len < _snap_h3_frames(max(22, int(context_length))))
+                    if p2_ctx_len < aligned_in_ctx_len:
+                        p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, int(context_overlap))
+                    else:
+                        p2_ctx_ov = min(_snap_h3_frames(max(5, int(context_overlap))), max(5, p2_ctx_len - 17))
+                    use_p2_ccw = bool(enable_context_windows) or (int(target_gen_len) > p2_ctx_len and p2_ctx_len < aligned_in_ctx_len)
 
                     pos_p2 = pos_p2_pre if pos_p2_pre is not None else _strip_minimax_refs(positive_base)
                     neg_p2 = neg_p2_pre if need_cfg_neg else []
@@ -3039,10 +3074,10 @@ class ComfyUIH3Edit:
             work_clip = None
             gc.collect()
 
-        # Release padded input & proc_mask_gen before VAE decode
+        # Release padded input & proc_mask_gen and unload DiT before FHD VAE decode
         gen_frames_input = None
         proc_mask_gen = None
-        gc.collect()
+        _unload_models_for_phase("Sampling -> VAE Decode")
 
         # 7. Decode & Restore Exact Original Size
         _send_progress(unique_id, "VAE decoding...", 0.82)
