@@ -160,6 +160,7 @@ Restart ComfyUI after installation.
 ### 1. `Edit / Mask` Tab
 - **Edit Mode**: `addguide_edit` / `refvideo_no_lora` / `latent_inpaint`
 - **Edit LoRA & LoRA Str**: Built-in LoRA selector and strength (`0.00–2.00`, active in `addguide_edit`).
+- **CodecOPSD & OPSD LoRA**: Optional bridge to official `ComfyUI-CodecOPSD` (active only when `Edit Mode = refvideo_no_lora` and the official node is installed; auto-skipped in `addguide_edit` / `latent_inpaint` and Pass 2).
 - **SAM 3.1 Ckpt & SAM Threshold**: Native SAM 3.1 checkpoint and detection score threshold (`0.00–1.00`).
 - **Mask Apply**: `post_composite` / `latent_mask` / `both` / `off`
 - **Mask Grow / Mask Blur / Mask Invert**: Live morphological expansion/shrinkage (`-64` to `+64` px), Gaussian edge feathering (`0.0–64.0`), and mask inversion.
@@ -183,6 +184,9 @@ Restart ComfyUI after installation.
 
 ## Changelog
 
+- **v0.2.14**
+  - **Optional CodecOPSD Bridge (`refvideo_no_lora` mode only)**: Added dynamic lookup bridge (`enable_codecopsd` / `codecopsd_lora` + `GET /h3_edit/codecopsd_status`) to official `ComfyUI-CodecOPSD` (`CodecOPSDRef2VAEncode` + `CodecOPSDLoRA`, V3 `io.Autogrow` & V1.5 `lora_scope="auto"` / `picture_size="Official setting"` supported) for Pass 1 reference-video token pruning in both single-pass and long-video `RefVideo Chunk Stitch` paths.
+  - Automatically disabled and greyed out in `addguide_edit` / `latent_inpaint` modes (and when `ComfyUI-CodecOPSD` is not installed), safely skipped in Pass 2, and cleanly released via `_release_cloned_patcher()` with automatic fallback to standard `refvideo_no_lora` on error.
 - **v0.2.13**
   - **Proportional Overlap Scaling in Pass 2 VRAM Guard (`_calc_pass2_guard_overlap`)**: When the Pass 2 VRAM guard caps `context_length` on 16–24 GB GPUs at high resolution (e.g. `124f -> 90f` or `73f`), automatically scales `context_overlap` down to ~1/3 of the guarded window length on H3's `17k + 5` grid (`90f -> 22f`, `73f -> 22f`, `107f -> 39f`). Cuts 30s FHD Pass 2 from **14 → 11 windows** on 24 GB GPUs (**20 → 14 windows** on 16 GB GPUs).
   - **Phase-Boundary Model Unload (`_unload_models_for_phase`)**: Unloads staged Qwen3-VL / VAE models after Pass 1 conditioning and unloads DiT before FHD VAE decoding to prevent Dynamic VRAM staging from spilling into shared GPU memory and system RAM.

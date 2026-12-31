@@ -159,6 +159,7 @@ pip install -r requirements.txt
 ### 1. `Edit / Mask` タブ
 - **Edit Mode**：`addguide_edit` / `refvideo_no_lora` / `latent_inpaint`
 - **Edit LoRA / LoRA Str**：内蔵 Edit LoRA の選択と適用強度（`0.00–2.00`、`addguide_edit` 時に有効）
+- **CodecOPSD / OPSD LoRA**：公式 `ComfyUI-CodecOPSD` への任意ブリッジ（`Edit Mode = refvideo_no_lora` かつ公式ノード導入時のみ有効、`addguide_edit` / `latent_inpaint` および Pass 2 では自動スキップ）
 - **SAM 3.1 Ckpt / SAM Threshold**：ネイティブ SAM 3.1 チェックポイントと検出閾値（`0.00–1.00`）
 - **Mask Apply**：`post_composite` / `latent_mask` / `both` / `off`
 - **Mask Grow / Mask Blur / Mask Invert**：マスクの膨張・収縮（`-64`〜`+64` px）、境界ぼかし（`0.0–64.0`）、マスク反転（プレビューに即時反映）
@@ -182,6 +183,9 @@ pip install -r requirements.txt
 
 ## 更新履歴（Changelog）
 
+- **v0.2.14**
+  - **`refvideo_no_lora` モード専用の任意 CodecOPSD ブリッジを追加**：公式 `ComfyUI-CodecOPSD`（`CodecOPSDRef2VAEncode` ＋ `CodecOPSDLoRA`、V3 `io.Autogrow` および V1.5 `lora_scope="auto"` / `picture_size="Official setting"` 対応）を動的検出して呼び出す `CodecOPSD` / `OPSD LoRA` 設定および `GET /h3_edit/codecopsd_status` API を追加しました。単一パス・長尺 `RefVideo Chunk Stitch` の両方の Pass 1 で参照動画トークン削減による高速化が効きます。
+  - `addguide_edit` / `latent_inpaint` 選択時および公式ノード未導入時は UI を自動グレーアウトしてスキップし、Pass 2 では適用せず `_release_cloned_patcher()` でクローンを解放、エラー時も通常の `refvideo_no_lora` へ安全にフォールバックします。
 - **v0.2.13**
   - **Pass 2 VRAM ガード時の Overlap 自動連動縮小（`_calc_pass2_guard_overlap`）**：16〜24 GB GPU × 高解像度で Pass 2 の `context_length` が自動キャップされた際（例：`124f -> 90f` / `73f`）、H3 格子（`17k + 5`）上で `context_overlap` も実効ウィンドウ長の約 1/3 以下（`90f -> 22f` / `73f -> 22f` / `107f -> 39f`）へ自動縮小するよう修正しました。30 秒 FHD の Pass 2 ウィンドウ数が 24 GB GPU で **14 → 11 ウィンドウ**、16 GB GPU で **20 → 14 ウィンドウ** へ削減されます。
   - **フェーズ境界のモデル解放（`_unload_models_for_phase`）**：Pass 1 コンディショニング完了後に Qwen3-VL / VAE を、FHD VAE デコード直前に DiT をそれぞれアンロードすることで、Dynamic VRAM ステージングによる共有 GPU メモリ張り付きやシステム RAM 逼迫を防ぎます。

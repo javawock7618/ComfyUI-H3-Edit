@@ -45,7 +45,39 @@ const HIDDEN_WIDGET_NAMES = [
     "fg_passthrough_blur",
     "fg_diff_gate",
     "manual_mask_track",
+    "enable_codecopsd",
+    "codecopsd_lora",
 ];
+
+let _h3edOpsdStatus = { loaded: false, available: false, loras: [], default_lora: "" };
+let _h3edOpsdPromise = null;
+
+function fetchH3EditCodecOpsdStatusOnce(onUpdate) {
+    if (_h3edOpsdStatus.loaded) {
+        onUpdate?.(_h3edOpsdStatus);
+        return;
+    }
+    if (!_h3edOpsdPromise) {
+        _h3edOpsdPromise = (async () => {
+            try {
+                const resp = await api.fetchApi("/h3_edit/codecopsd_status");
+                if (resp && resp.ok) {
+                    const data = await resp.json();
+                    _h3edOpsdStatus = {
+                        loaded: true,
+                        available: Boolean(data?.available),
+                        loras: Array.isArray(data?.loras) ? data.loras.map(String) : [],
+                        default_lora: typeof data?.default_lora === "string" ? data.default_lora : "",
+                    };
+                    return _h3edOpsdStatus;
+                }
+            } catch (_) {}
+            _h3edOpsdStatus = { loaded: true, available: false, loras: [], default_lora: "" };
+            return _h3edOpsdStatus;
+        })();
+    }
+    _h3edOpsdPromise.then((st) => onUpdate?.(st));
+}
 
 function isVueNodesMode() {
     return Boolean(window.LiteGraph?.vueNodesMode);
@@ -3337,6 +3369,60 @@ function createH3EditUI(node) {
     const chkManualTrack = makeCheckbox(getWidget("manual_mask_track"), () => renderMaskOverlay(), tipManualTrack);
     const rVfxLora = makeRow("Edit LoRA", selVfxLora, tipVfxLora);
     const rVfxStr = makeRow("LoRA Str", numVfxStr.box, tipVfxStr);
+
+    const tipOpsdEn = "Optional ComfyUI-CodecOPSD bridge (refvideo_no_lora mode only; accelerates Pass 1 reference video token pruning)";
+    const tipOpsdLora = "CodecOPSD Ref2VA LoRA file (e.g. codecopsd_minimax_h3_ref2va_v1.5.safetensors, lora_scope=auto) for refvideo_no_lora Pass 1";
+    const wEnOpsd = getWidget("enable_codecopsd");
+    const wOpsdLora = getWidget("codecopsd_lora");
+    const chkOpsd = makeCheckbox(wEnOpsd, () => syncSettingsUI(), tipOpsdEn);
+    const selOpsdLora = document.createElement("select");
+    selOpsdLora.className = "h3ed-select";
+    selOpsdLora.title = tipOpsdLora;
+    selOpsdLora.addEventListener("pointerdown", (e) => e.stopPropagation());
+    selOpsdLora.addEventListener("mousedown", (e) => e.stopPropagation());
+    selOpsdLora.addEventListener("change", () => {
+        if (wOpsdLora) {
+            wOpsdLora.value = selOpsdLora.value;
+            wOpsdLora.callback?.(selOpsdLora.value);
+        }
+        syncSettingsUI();
+    });
+    const populateOpsdLoraOptions = (loras, defaultLora) => {
+        const curVal = String(wOpsdLora?.value ?? "").trim();
+        selOpsdLora.innerHTML = "";
+        const optNone = document.createElement("option");
+        optNone.value = "";
+        optNone.textContent = loras.length > 0 ? "(auto detect)" : "(not installed)";
+        selOpsdLora.appendChild(optNone);
+        const seen = new Set([""]);
+        for (const item of loras) {
+            const s = String(item);
+            if (seen.has(s)) continue;
+            seen.add(s);
+            const o = document.createElement("option");
+            o.value = s;
+            o.textContent = s;
+            selOpsdLora.appendChild(o);
+        }
+        if (curVal && !seen.has(curVal)) {
+            const o = document.createElement("option");
+            o.value = curVal;
+            o.textContent = curVal;
+            selOpsdLora.appendChild(o);
+        }
+        if (!curVal && defaultLora && _h3edOpsdStatus.available) {
+            if (wOpsdLora) {
+                wOpsdLora.value = defaultLora;
+                wOpsdLora.callback?.(defaultLora);
+            }
+            selOpsdLora.value = defaultLora;
+        } else {
+            selOpsdLora.value = curVal;
+        }
+    };
+    populateOpsdLoraOptions(_h3edOpsdStatus.loras, _h3edOpsdStatus.default_lora);
+    const rOpsdEn = makeRow("CodecOPSD", chkOpsd, tipOpsdEn);
+    const rOpsdLora = makeRow("OPSD LoRA", selOpsdLora, tipOpsdLora);
     const rSamThr = makeRow("SAM Threshold", numSamThr.box, tipSamThr);
     const rMaskGrow = makeRow("Mask Grow", numMaskGrow.box, tipMaskGrow);
     const rMaskBlur = makeRow("Mask Blur", numMaskBlur.box, tipMaskBlur);
@@ -3405,6 +3491,8 @@ function createH3EditUI(node) {
         modeTipBox,
         rVfxLora,
         rVfxStr,
+        rOpsdEn,
+        rOpsdLora,
         Object.assign(document.createElement("div"), { className: "h3ed-div" }),
         Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "SAM 3.1 Mask" }),
         makeRow("SAM 3.1 Ckpt", selSamCkpt, tipSamCkpt),
@@ -3599,6 +3687,29 @@ function createH3EditUI(node) {
         rVfxLora.classList.toggle("dimmed", loraDim);
         rVfxStr.classList.toggle("dimmed", loraDim);
 
+        const isRefVideo = mode === "refvideo_no_lora";
+        const opsdLoaded = Boolean(_h3edOpsdStatus.loaded);
+        const opsdAvail = Boolean(_h3edOpsdStatus.available);
+        const opsdUsable = isRefVideo && (!opsdLoaded || opsdAvail);
+        const opsdOn = opsdUsable && Boolean(wEnOpsd?.value);
+        chkOpsd.checked = Boolean(wEnOpsd?.value);
+        chkOpsd.disabled = !opsdUsable;
+        rOpsdEn.classList.toggle("dimmed", !opsdUsable);
+        const opsdEnTip = !isRefVideo
+            ? "CodecOPSD is only available when Edit Mode is set to 'refvideo_no_lora'"
+            : (opsdLoaded && !opsdAvail)
+                ? "Official ComfyUI-CodecOPSD not detected (install Kiteretsu77/CodecOPSD to enable)"
+                : tipOpsdEn;
+        rOpsdEn.title = opsdEnTip;
+        chkOpsd.title = opsdEnTip;
+        selOpsdLora.disabled = !opsdUsable || !opsdOn;
+        rOpsdLora.classList.toggle("dimmed", !opsdUsable || !opsdOn);
+        rOpsdLora.title = !isRefVideo ? opsdEnTip : tipOpsdLora;
+        selOpsdLora.title = rOpsdLora.title;
+        if (wOpsdLora?.value != null && selOpsdLora.value !== String(wOpsdLora.value)) {
+            selOpsdLora.value = String(wOpsdLora.value);
+        }
+
         const maskModeVal = String(getWidget("mask_apply_mode")?.value ?? "post_composite");
         const maskOff = maskModeVal === "off";
         for (const el of [rSamThr, rMaskGrow, rMaskBlur, rMaskInv, rManualTrack]) el.classList.toggle("dimmed", maskOff);
@@ -3660,6 +3771,11 @@ function createH3EditUI(node) {
         selScope.value = String(getWidget("output_scope")?.value ?? "splice_full_video");
         chkSnap.checked = Boolean(getWidget("snap_17k5")?.value);
     }
+
+    fetchH3EditCodecOpsdStatusOnce((st) => {
+        populateOpsdLoraOptions(st.loras, st.default_lora);
+        syncSettingsUI();
+    });
 
     selEditMode.addEventListener("change", () => {
         const nextMode = String(selEditMode.value || "addguide_edit");

@@ -615,7 +615,9 @@ def _find_node_class(candidate_names):
 
 
 def _unwrap_node_output(res):
-    if hasattr(res, "result"):
+    if hasattr(res, "args"):
+        res = res.args
+    elif hasattr(res, "result"):
         res = res.result
     if isinstance(res, dict) and "result" in res:
         res = res["result"]
@@ -1466,6 +1468,287 @@ def _release_cloned_patcher(patcher, original_patcher):
             pass
 
 
+# =========================================================================
+# Optional CodecOPSD Bridge (refvideo_no_lora mode only — dynamic lookup)
+# =========================================================================
+
+def _is_interrupt_exc(exc: BaseException) -> bool:
+    int_cls = getattr(comfy.model_management, "InterruptProcessingException", None)
+    if isinstance(int_cls, type) and isinstance(exc, int_cls):
+        return True
+    return type(exc).__name__ == "InterruptProcessingException"
+
+
+def _find_codecopsd_nodes():
+    """Dynamically locate official ComfyUI-CodecOPSD Ref2VA nodes (ignoring Save & Image nodes)."""
+    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) or {}
+    disp = getattr(comfy_nodes, "NODE_DISPLAY_NAME_MAPPINGS", {}) or {}
+    cond_key = "CodecOPSDRef2VAEncode" if "CodecOPSDRef2VAEncode" in mappings else None
+    lora_key = "CodecOPSDLoRA" if "CodecOPSDLoRA" in mappings else None
+    if cond_key and lora_key:
+        return cond_key, lora_key
+
+    for k in mappings.keys():
+        kl = str(k).lower()
+        dl = str(disp.get(k, "")).lower()
+        if "codecopsd" not in kl and "codecopsd" not in dl:
+            continue
+        if any(skip in kl or skip in dl for skip in ("save", "image")):
+            continue
+        if "lora" in kl or "lora" in dl:
+            lora_key = lora_key or k
+        elif any(tok in kl or tok in dl for tok in ("ref2va", "reference to video", "encode")):
+            cond_key = cond_key or k
+    return cond_key, lora_key
+
+
+def _codecopsd_lora_sort_key(name: str):
+    """Prioritize CodecOPSD Ref2VA LoRAs (newest version such as v1.5 first)."""
+    sl = str(name or "").lower()
+    is_opsd = "codecopsd" in sl
+    is_img = "image" in sl and "ref2va" not in sl and "video" not in sl
+    is_ref2va = is_opsd and not is_img
+    m = re.search(r"v(\d+)(?:\.(\d+))?", sl)
+    ver_rank = (-int(m.group(1)), -int(m.group(2) or 0)) if m else (0, 0)
+    tier = 0 if is_ref2va else (1 if is_opsd else 2)
+    return (tier, ver_rank, sl)
+
+
+def _get_available_codecopsd_loras():
+    try:
+        loras = list(folder_paths.get_filename_list("loras") or [])
+        loras.sort(key=_codecopsd_lora_sort_key)
+        return loras
+    except Exception:
+        return []
+
+
+def _extract_node_input_schema(cls):
+    """Read input names, defaults, V3 Autogrow prefixes, and combo options from define_schema() / INPUT_TYPES()."""
+    defaults = {}
+    all_keys = set()
+    autogrow_prefixes = {}
+    combo_options = {}
+    if cls is None:
+        return all_keys, defaults, autogrow_prefixes, combo_options
+    try:
+        if hasattr(cls, "define_schema") and callable(cls.define_schema):
+            schema = cls.define_schema()
+            for inp in (getattr(schema, "inputs", None) or []):
+                k = getattr(inp, "id", None) or getattr(inp, "name", None)
+                if not k:
+                    continue
+                all_keys.add(k)
+                if hasattr(inp, "default") and getattr(inp, "default") is not None:
+                    defaults[k] = getattr(inp, "default")
+                opts = getattr(inp, "options", None)
+                if isinstance(opts, (list, tuple)) and len(opts) > 0:
+                    combo_options[k] = list(opts)
+                tpl = getattr(inp, "template", None)
+                if tpl is not None:
+                    pref = getattr(tpl, "prefix", None)
+                    if isinstance(pref, str) and pref:
+                        autogrow_prefixes[k] = pref
+    except Exception:
+        pass
+    try:
+        if hasattr(cls, "INPUT_TYPES") and callable(cls.INPUT_TYPES):
+            spec = cls.INPUT_TYPES()
+            if isinstance(spec, dict):
+                for section in ("required", "optional"):
+                    sec = spec.get(section)
+                    if not isinstance(sec, dict):
+                        continue
+                    for k, v in sec.items():
+                        all_keys.add(k)
+                        if isinstance(v, (list, tuple)) and len(v) >= 1:
+                            if len(v) >= 2 and isinstance(v[1], dict) and "default" in v[1]:
+                                defaults[k] = v[1]["default"]
+                            if isinstance(v[0], (list, tuple)) and len(v[0]) > 0:
+                                combo_options[k] = list(v[0])
+                                if k not in defaults:
+                                    defaults[k] = v[0][0]
+    except Exception:
+        pass
+    return all_keys, defaults, autogrow_prefixes, combo_options
+
+
+def _invoke_node_flex(node_name: str, candidate_kwargs: dict):
+    """Invoke a third-party ComfyUI node flexibly by matching its V3 schema / INPUT_TYPES / signature."""
+    cls = comfy_nodes.NODE_CLASS_MAPPINGS.get(node_name)
+    if cls is None:
+        raise RuntimeError(f"ComfyUI node '{node_name}' is not registered.")
+    all_keys, defaults, _, _ = _extract_node_input_schema(cls)
+
+    if hasattr(cls, "execute") and callable(getattr(cls, "execute")):
+        fn = cls.execute
+    else:
+        inst = cls()
+        fn = getattr(inst, getattr(cls, "FUNCTION", "execute"))
+
+    sig_params = set()
+    accepts_varkw = False
+    try:
+        sig = inspect.signature(fn)
+        for pname, p in sig.parameters.items():
+            if p.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_varkw = True
+            elif pname not in ("cls", "self"):
+                sig_params.add(pname)
+    except Exception:
+        pass
+
+    known_keys = all_keys | sig_params
+    call_kw = {}
+    for k, dv in defaults.items():
+        if accepts_varkw or not sig_params or k in sig_params:
+            call_kw[k] = dv
+    for k, v in candidate_kwargs.items():
+        if v is None:
+            continue
+        if (k in sig_params) or (k in all_keys and (accepts_varkw or not sig_params)):
+            call_kw[k] = v
+        elif not known_keys and accepts_varkw:
+            call_kw[k] = v
+
+    return _unwrap_node_output(fn(**call_kw))
+
+
+def _apply_codecopsd_lora_patch(model, lora_name: str):
+    """Apply official CodecOPSD LoRA node to a Pass 1 model (refvideo_no_lora mode only)."""
+    _, lora_key = _find_codecopsd_nodes()
+    if not lora_key:
+        raise RuntimeError("Official ComfyUI-CodecOPSD LoRA node is not installed.")
+    lora_sel = str(lora_name or "").strip()
+    if not lora_sel or lora_sel.lower() == "none":
+        loras = _get_available_codecopsd_loras()
+        opsd = [x for x in loras if _codecopsd_lora_sort_key(x)[0] == 0]
+        if not opsd:
+            opsd = [x for x in loras if "codecopsd" in str(x).lower()]
+        if opsd:
+            lora_sel = opsd[0]
+        else:
+            raise ValueError("No CodecOPSD LoRA selected or found in models/loras.")
+
+    cands = {
+        "model": model,
+        "lora_name": lora_sel,
+        "lora": lora_sel,
+        "lora_path": lora_sel,
+        "strength": 1.0,
+        "strength_model": 1.0,
+        "sage_attention": False,
+        "lora_scope": "auto",
+    }
+    res = _invoke_node_flex(lora_key, cands)
+    patched = res[0] if isinstance(res, (list, tuple)) and len(res) > 0 else res
+    print(f"{LOG_PREFIX} Applied optional CodecOPSD LoRA '{lora_sel}' (lora_scope=auto) for refvideo_no_lora Pass 1.")
+    return patched
+
+
+def _encode_refvideo_with_codecopsd(
+    cond_key: str,
+    clip,
+    vae_video,
+    vae_audio,
+    prompt: str,
+    width: int,
+    height: int,
+    frame_count: int,
+    draft_video: torch.Tensor,
+    ref_images: list,
+):
+    """Invoke official MiniMax H3 Reference to Video with CodecOPSD node for refvideo_no_lora.
+    Supports both ComfyUI V3 io.Autogrow dicts and V1 flat inputs."""
+    cls = comfy_nodes.NODE_CLASS_MAPPINGS.get(cond_key)
+    all_keys, _, ag_prefixes, combo_options = _extract_node_input_schema(cls)
+    fn = getattr(cls, "execute", None) if (cls is not None and callable(getattr(cls, "execute", None))) else None
+    sig_names = set()
+    if fn is not None:
+        try:
+            sig_names = set(inspect.signature(fn).parameters.keys())
+        except Exception:
+            sig_names = set()
+    known = all_keys | sig_names
+
+    uses_autogrow_dicts = any(k in known for k in ("ref_images", "ref_videos", "ref_video_audios", "ref_audios"))
+
+    cands = {
+        "clip": clip,
+        "vae": vae_video,
+        "vae_video": vae_video,
+        "video_vae": vae_video,
+        "audio_vae": vae_audio,
+        "vae_audio": vae_audio,
+        "prompt": str(prompt or ""),
+        "text": str(prompt or ""),
+        "width": int(width),
+        "height": int(height),
+        "length": int(frame_count),
+        "frame_count": int(frame_count),
+        "num_frames": int(frame_count),
+        "ref_image_size": "match",
+    }
+
+    pic_opts = combo_options.get("picture_size") or []
+    if pic_opts:
+        official_opt = next((o for o in pic_opts if "official" in str(o).lower()), None)
+        cands["picture_size"] = official_opt if official_opt is not None else pic_opts[0]
+
+    valid_imgs = _normalize_ref_images_arg(ref_images)
+    if uses_autogrow_dicts:
+        img_pref = ag_prefixes.get("ref_images", "ref_image_")
+        vid_pref = ag_prefixes.get("ref_videos", "ref_video_")
+        vaud_pref = ag_prefixes.get("ref_video_audios", "ref_video_audio_")
+        aud_pref = ag_prefixes.get("ref_audios", "ref_audio_")
+        cands["ref_images"] = {f"{img_pref}{i}": img for i, img in enumerate(valid_imgs)}
+        cands["ref_videos"] = {f"{vid_pref}0": draft_video}
+        cands["ref_video_audios"] = {}
+        cands["ref_audios"] = {}
+    else:
+        zero_based = any(k in known for k in ("ref_image_0", "ref_video_0", "ref_audio_0"))
+        offset = 0 if zero_based else 1
+        cands[f"ref_video_{offset}"] = draft_video
+        for i, img in enumerate(valid_imgs):
+            cands[f"ref_image_{i + offset}"] = img
+
+    res = _invoke_node_flex(cond_key, cands)
+    pos_out = None
+    neg_out = None
+    av_lat_out = None
+    if isinstance(res, (list, tuple)):
+        if len(res) >= 3:
+            pos_out, neg_out, av_lat_out = res[0], res[1], res[2]
+        elif len(res) == 2:
+            pos_out = res[0]
+            if _is_nested_av_latent(res[1]):
+                av_lat_out = res[1]
+            else:
+                neg_out = res[1]
+        elif len(res) == 1:
+            pos_out = res[0]
+    else:
+        pos_out = res
+
+    has_refs = isinstance(pos_out, (list, tuple)) and any(
+        isinstance(item, (list, tuple))
+        and len(item) >= 2
+        and isinstance(item[1], dict)
+        and bool(item[1].get("minimax_refs"))
+        for item in pos_out
+    )
+    if not has_refs:
+        print(
+            f"{LOG_PREFIX} Warning: CodecOPSD conditioning returned no 'minimax_refs' "
+            f"(images={len(valid_imgs)}, videos=1, autogrow={uses_autogrow_dicts})."
+        )
+    else:
+        print(
+            f"{LOG_PREFIX} CodecOPSD encoded refs OK (images={len(valid_imgs)}, videos=1, autogrow={uses_autogrow_dicts})."
+        )
+    return pos_out, neg_out, av_lat_out
+
+
 def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float, direction: str = "bidirectional", threshold: float = 0.1) -> torch.Tensor:
     if strength <= 0.001 or images.shape[0] < 3 or optical_flow_model is None:
         return images
@@ -1704,6 +1987,7 @@ def _build_h3_conditioning_and_latent(
     ref_images=None,
     sam_mask_draft=None,
     mask_apply_mode: str = "post_composite",
+    codecopsd_cond_key: str = None,
 ):
     """
     Constructs MiniMax-H3 V3 conditioning & AV NestedTensor latent for Pass 1.
@@ -1777,36 +2061,59 @@ def _build_h3_conditioning_and_latent(
             pos = ag_res[0]
 
     elif edit_mode == "refvideo_no_lora":
-        _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
-        if r2v_cls is None:
-            raise RuntimeError("MiniMaxH3ReferenceToVideo node not found for refvideo_no_lora mode.")
-        param_names = _get_callable_param_names(r2v_cls)
-        r2v_kwargs = {
-            "clip": clip,
-            "prompt": str(prompt_text or ""),
-            "vae": vae_video,
-            "vae_video": vae_video,
-            "audio_vae": vae_audio,
-            "vae_audio": vae_audio,
-            "width": int(w),
-            "height": int(h),
-            "length": int(num_frames),
-            "batch_size": 1,
-            "ref_image_size": "match",
-        }
-        if not param_names or "ref_videos" in param_names:
-            r2v_kwargs["ref_videos"] = {"ref_video_0": draft_video}
-        else:
-            r2v_kwargs["ref_video_0"] = draft_video
-        _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
+        used_opsd_cond = False
+        if codecopsd_cond_key:
+            pos_o, neg_o, av_o = _encode_refvideo_with_codecopsd(
+                cond_key=codecopsd_cond_key,
+                clip=clip,
+                vae_video=vae_video,
+                vae_audio=vae_audio,
+                prompt=str(prompt_text or ""),
+                width=int(w),
+                height=int(h),
+                frame_count=int(num_frames),
+                draft_video=draft_video,
+                ref_images=ref_list,
+            )
+            if pos_o is not None:
+                pos = pos_o
+                if neg_o is not None:
+                    neg = neg_o
+                if _is_nested_av_latent(av_o):
+                    av_latent = av_o
+                used_opsd_cond = True
 
-        res = _call_comfy_node(r2v_cls, **r2v_kwargs)
-        if len(res) >= 3:
-            pos, neg, av_latent = res[0], res[1], res[2]
-        elif len(res) == 2:
-            pos, av_latent = res[0], res[1]
-        else:
-            pos = res[0]
+        if not used_opsd_cond:
+            _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+            if r2v_cls is None:
+                raise RuntimeError("MiniMaxH3ReferenceToVideo node not found for refvideo_no_lora mode.")
+            param_names = _get_callable_param_names(r2v_cls)
+            r2v_kwargs = {
+                "clip": clip,
+                "prompt": str(prompt_text or ""),
+                "vae": vae_video,
+                "vae_video": vae_video,
+                "audio_vae": vae_audio,
+                "vae_audio": vae_audio,
+                "width": int(w),
+                "height": int(h),
+                "length": int(num_frames),
+                "batch_size": 1,
+                "ref_image_size": "match",
+            }
+            if not param_names or "ref_videos" in param_names:
+                r2v_kwargs["ref_videos"] = {"ref_video_0": draft_video}
+            else:
+                r2v_kwargs["ref_video_0"] = draft_video
+            _inject_ref_images_into_r2v_kwargs(r2v_kwargs, param_names, ref_list)
+
+            res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+            if len(res) >= 3:
+                pos, neg, av_latent = res[0], res[1], res[2]
+            elif len(res) == 2:
+                pos, av_latent = res[0], res[1]
+            else:
+                pos = res[0]
         if not _is_nested_av_latent(av_latent):
             av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
         # Inject encoded source video into video latent stream (MiniMaxH3ReferenceToVideo returns zero latent)
@@ -2177,6 +2484,8 @@ def _sample_refvideo_windowed(
     scheduler: str,
     denoise: float,
     unique_id=None,
+    codecopsd_cond_key: str = None,
+    codecopsd_lora: str = "",
 ):
     """Window-aligned chunked RefVideo sampling for MiniMax-H3.
     Slices ref_video_0 per 17k+5 / 5k+2 window so each context window conditions ONLY on its own
@@ -2222,27 +2531,66 @@ def _sample_refvideo_windowed(
     prev_f1 = 0
     _, addguide_cls = _find_node_class(["MiniMaxH3AddGuide"])
 
-    for w_idx, (f0, f1, l0, l1) in enumerate(windows):
+    eff_opsd_key = codecopsd_cond_key
+    opsd_model = None
+    active_model = model
+
+    try:
+      for w_idx, (f0, f1, l0, l1) in enumerate(windows):
         prog = 0.28 + 0.34 * (float(w_idx) / float(max(1, num_windows)))
         _send_progress(unique_id, f"Sampling RefVideo win {w_idx + 1}/{num_windows} ({w}x{h})...", prog)
 
         win_video = work_video[f0:f1]
         win_mask = work_mask[f0:f1] if work_mask is not None else None
 
-        win_pos, win_neg, win_latent = _build_h3_conditioning_and_latent(
-            edit_mode="refvideo_no_lora",
-            clip=clip,
-            prompt_text=prompt_text,
-            positive_base=positive_base,
-            negative_base=negative_base,
-            vae_video=vae_video,
-            vae_audio=vae_audio,
-            draft_video=win_video,
-            fps=fps,
-            ref_images=ref_images,
-            sam_mask_draft=None,
-            mask_apply_mode="off",
-        )
+        win_opsd_ok = False
+        if eff_opsd_key:
+            try:
+                win_pos, win_neg, win_latent = _build_h3_conditioning_and_latent(
+                    edit_mode="refvideo_no_lora",
+                    clip=clip,
+                    prompt_text=prompt_text,
+                    positive_base=positive_base,
+                    negative_base=negative_base,
+                    vae_video=vae_video,
+                    vae_audio=vae_audio,
+                    draft_video=win_video,
+                    fps=fps,
+                    ref_images=ref_images,
+                    sam_mask_draft=None,
+                    mask_apply_mode="off",
+                    codecopsd_cond_key=eff_opsd_key,
+                )
+                win_opsd_ok = True
+                if opsd_model is None:
+                    opsd_model = _apply_codecopsd_lora_patch(model, codecopsd_lora)
+                    active_model = opsd_model
+            except Exception as e:
+                if _is_interrupt_exc(e):
+                    raise
+                print(f"{LOG_PREFIX} CodecOPSD failed in RefVideo window {w_idx + 1} ({e}); falling back to standard RefVideo.")
+                eff_opsd_key = None
+                if opsd_model is not None:
+                    _release_cloned_patcher(opsd_model, model)
+                    opsd_model = None
+                active_model = model
+                win_opsd_ok = False
+
+        if not win_opsd_ok:
+            win_pos, win_neg, win_latent = _build_h3_conditioning_and_latent(
+                edit_mode="refvideo_no_lora",
+                clip=clip,
+                prompt_text=prompt_text,
+                positive_base=positive_base,
+                negative_base=negative_base,
+                vae_video=vae_video,
+                vae_audio=vae_audio,
+                draft_video=win_video,
+                fps=fps,
+                ref_images=ref_images,
+                sam_mask_draft=None,
+                mask_apply_mode="off",
+            )
 
         # Continuity anchor from previous window's overlap region
         if w_idx > 0 and acc_v is not None and acc_vw is not None:
@@ -2300,7 +2648,7 @@ def _sample_refvideo_windowed(
             win_latent = _apply_h3_av_noise_mask(win_latent, win_mask)
 
         sampled_win = _sample_latent(
-            model,
+            active_model,
             seed=int(seed),
             steps=int(steps),
             cfg=float(cfg),
@@ -2372,6 +2720,10 @@ def _sample_refvideo_windowed(
                 acc_a[..., a0:a1] += wa_f32[..., :use_at] * w_a
                 acc_aw[..., a0:a1] += w_a
             del wa, wa_f32, win_a_lat
+    finally:
+        if opsd_model is not None:
+            _release_cloned_patcher(opsd_model, model)
+            opsd_model = None
 
     prev_decoded_frames = None
     dev = comfy.model_management.intermediate_device()
@@ -2549,6 +2901,8 @@ class ComfyUIH3Edit:
                 "fg_passthrough_blur": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Tight edge feather radius (px) for foreground passthrough silhouettes."}),
                 "fg_diff_gate": ("FLOAT", {"default": 0.08, "min": 0.0, "max": 0.50, "step": 0.01, "tooltip": "Blob-level low-frequency diff gate vs original video (0.00 = OFF). Rejects static poster/sign false positives while preserving moving foreground silhouettes."}),
                 "manual_mask_track": ("BOOLEAN", {"default": True, "tooltip": "Automatically track manual Edit Mask strokes across camera pan/tilt/zoom motion from the painted reference frame."}),
+                "enable_codecopsd": ("BOOLEAN", {"default": False, "tooltip": "Optional bridge to official ComfyUI-CodecOPSD (if installed) for faster Pass 1 in refvideo_no_lora mode only (auto-ignored in addguide_edit / latent_inpaint & Pass 2)."}),
+                "codecopsd_lora": ("STRING", {"default": "", "multiline": False, "tooltip": "CodecOPSD Ref2VA LoRA filename (e.g. codecopsd_minimax_h3_ref2va_v1.5.safetensors) used when enable_codecopsd is ON in refvideo_no_lora mode."}),
             },
             "optional": {
                 "prompt_input": ("STRING", {"forceInput": True, "tooltip": "Optional external prompt override."}),
@@ -2603,6 +2957,8 @@ class ComfyUIH3Edit:
         fg_passthrough_blur=1.5,
         fg_diff_gate=0.08,
         manual_mask_track=True,
+        enable_codecopsd=False,
+        codecopsd_lora="",
         prompt_input=None,
         latent_upscale_model=None,
         optical_flow_model=None,
@@ -2857,6 +3213,23 @@ class ComfyUIH3Edit:
                         f"(denoise={float(denoise):.2f}): {orig_sh1:.1f} -> {applied_sh1:.1f}"
                     )
 
+            opsd_cond_key = None
+            if bool(enable_codecopsd):
+                if edit_mode == "refvideo_no_lora":
+                    _oc_key, _ol_key = _find_codecopsd_nodes()
+                    if _oc_key and _ol_key:
+                        opsd_cond_key = _oc_key
+                    else:
+                        print(
+                            f"{LOG_PREFIX} enable_codecopsd=True but official ComfyUI-CodecOPSD Ref2VA nodes "
+                            "were not found; falling back to standard refvideo_no_lora."
+                        )
+                else:
+                    print(
+                        f"{LOG_PREFIX} CodecOPSD is only active in edit_mode='refvideo_no_lora' "
+                        f"(current='{edit_mode}'); skipping."
+                    )
+
             aligned_ctx_len = _snap_h3_frames(max(22, int(context_length)))
             use_windowed_refvideo = (
                 edit_mode == "refvideo_no_lora"
@@ -2895,28 +3268,67 @@ class ComfyUIH3Edit:
                     scheduler=scheduler,
                     denoise=float(denoise),
                     unique_id=unique_id,
+                    codecopsd_cond_key=opsd_cond_key,
+                    codecopsd_lora=str(codecopsd_lora or ""),
                 )
                 work_clip = None
                 _release_cloned_patcher(work_model, model)
                 work_model = None
             else:
-                pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
-                    edit_mode=edit_mode,
-                    clip=work_clip,
-                    prompt_text=final_prompt,
-                    positive_base=positive_base,
-                    negative_base=negative_base,
-                    vae_video=vae_video,
-                    vae_audio=vae_audio,
-                    draft_video=draft_video,
-                    fps=fps,
-                    ref_images=ref_images,
-                    sam_mask_draft=draft_mask,
-                    mask_apply_mode=mask_apply_mode,
-                )
+                used_opsd_p1 = False
+                if opsd_cond_key:
+                    try:
+                        pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
+                            edit_mode=edit_mode,
+                            clip=work_clip,
+                            prompt_text=final_prompt,
+                            positive_base=positive_base,
+                            negative_base=negative_base,
+                            vae_video=vae_video,
+                            vae_audio=vae_audio,
+                            draft_video=draft_video,
+                            fps=fps,
+                            ref_images=ref_images,
+                            sam_mask_draft=draft_mask,
+                            mask_apply_mode=mask_apply_mode,
+                            codecopsd_cond_key=opsd_cond_key,
+                        )
+                        used_opsd_p1 = True
+                    except Exception as e:
+                        if _is_interrupt_exc(e):
+                            raise
+                        print(f"{LOG_PREFIX} CodecOPSD conditioning failed ({e}); falling back to standard refvideo_no_lora.")
+                        used_opsd_p1 = False
+
+                if not used_opsd_p1:
+                    pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
+                        edit_mode=edit_mode,
+                        clip=work_clip,
+                        prompt_text=final_prompt,
+                        positive_base=positive_base,
+                        negative_base=negative_base,
+                        vae_video=vae_video,
+                        vae_audio=vae_audio,
+                        draft_video=draft_video,
+                        fps=fps,
+                        ref_images=ref_images,
+                        sam_mask_draft=draft_mask,
+                        mask_apply_mode=mask_apply_mode,
+                    )
                 # Release cloned CLIP and unload staged Qwen3-VL / VAE before Pass 1 DiT loading
                 work_clip = None
                 _unload_models_for_phase("Conditioning -> Pass 1")
+
+                if used_opsd_p1:
+                    try:
+                        opsd_patched = _apply_codecopsd_lora_patch(work_model, str(codecopsd_lora or ""))
+                        if opsd_patched is not work_model:
+                            _release_cloned_patcher(work_model, model)
+                            work_model = opsd_patched
+                    except Exception as e:
+                        if _is_interrupt_exc(e):
+                            raise
+                        print(f"{LOG_PREFIX} CodecOPSD LoRA patch failed ({e}); running Pass 1 with base model.")
 
                 # 4. Native Context Windows
                 work_model_cw = _apply_native_context_windows(
@@ -3202,6 +3614,28 @@ class ComfyUIH3Edit:
 
 if PromptServer is not None and web is not None:
     routes = PromptServer.instance.routes
+
+    @routes.get("/h3_edit/codecopsd_status")
+    async def h3_edit_codecopsd_status(request):
+        cond_key, lora_key = _find_codecopsd_nodes()
+        loras = _get_available_codecopsd_loras()
+        default_lora = ""
+        for item in loras:
+            if _codecopsd_lora_sort_key(item)[0] == 0:
+                default_lora = str(item)
+                break
+        if not default_lora:
+            for item in loras:
+                if "codecopsd" in str(item).lower():
+                    default_lora = str(item)
+                    break
+        return web.json_response({
+            "available": bool(cond_key and lora_key),
+            "cond_node": cond_key or "",
+            "lora_node": lora_key or "",
+            "loras": loras,
+            "default_lora": default_lora,
+        })
 
     @routes.post("/h3_edit/sam3_preview")
     async def h3_edit_sam3_preview(request):
